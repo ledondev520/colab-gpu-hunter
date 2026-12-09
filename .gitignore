@@ -1,0 +1,22 @@
+# Local runtime config and secrets (never commit)
+config.json
+*.local.json
+*.env
+*.key
+*.pem
+*_ed25519*
+*.pid
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# OS files
+.DS_Store

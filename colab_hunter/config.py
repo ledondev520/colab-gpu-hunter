@@ -1,0 +1,268 @@
+"""Configuration loading, path expansion, and environment discovery."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG_CANDIDATES = (
+    Path("config.json"),
+    Path.home() / ".config" / "colab-gpu-hunter" / "config.json",
+)
+
+
+def expand_path(raw: str | Path | None) -> Path | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    return Path(os.path.expandvars(s)).expanduser()
+
+
+def discover_colab_binaries(explicit_venv_py: str = "") -> tuple[str | None, Path | None]:
+    """Locate the `colab` CLI executable and its owning venv Python interpreter."""
+    colab_bin = shutil.which("colab")
+    if not colab_bin:
+        for cand in (
+            Path.home() / ".local" / "bin" / "colab",
+            Path("/opt/homebrew/bin/colab"),
+            Path("/usr/local/bin/colab"),
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                colab_bin = str(cand)
+                break
+
+    venv_py: Path | None = expand_path(explicit_venv_py) if explicit_venv_py else None
+    if venv_py and not venv_py.is_file():
+        venv_py = None
+
+    if venv_py is None and colab_bin:
+        resolved = Path(colab_bin).resolve()
+        for name in ("python3", "python"):
+            cand = resolved.parent / name
+            if cand.is_file():
+                venv_py = cand
+                break
+
+    return colab_bin, venv_py
+
+
+@dataclass
+class AccountConfig:
+    name: str
+    label: str
+    adc_path: Path
+    colab_config_path: Path
+
+
+@dataclass
+class TunnelConfig:
+    enabled: bool = False
+    vps_host: str = ""
+    vps_ssh_alias: str = ""
+    vps_user: str = ""
+    tunnel_key_path: Path | None = None
+    remote_port: int = 18942
+    local_port: int = 18080
+    extra_forwards: list[dict[str, int]] = field(default_factory=list)
+    public_probe_url: str = ""
+    public_probe_header: str = ""
+    public_probe_expect: str = ""
+
+
+@dataclass
+class DemandConfig:
+    enabled: bool = False
+    status_url: str = ""
+    vps_ssh_alias: str = ""
+    local_status_port: int = 18940
+    poll_sec: int = 20
+
+
+@dataclass
+class NotifyConfig:
+    macos_native: bool = True
+    telegram_enabled: bool = False
+    telegram_env_path: Path | None = None
+    telegram_action_label: str = ""
+    telegram_action_url: str = ""
+    telegram_vps_relay_alias: str = ""
+
+
+@dataclass
+class WorkloadConfig:
+    kind: str = "noop"
+    session_name: str = "colab-gpu-worker"
+    health_url: str = "http://127.0.0.1:18080/health"
+    api_key_path: Path | None = None
+    custom_script_path: Path | None = None
+    llama_release_tag: str = "b13044"
+    llama_model_id: str = "local-llm"
+    llama_gguf_files: list[dict[str, str]] = field(default_factory=list)
+    llama_gguf_entry: str = ""
+    llama_mmproj: str = ""
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class HunterConfig:
+    config_path: Path
+    state_dir: Path
+    pid_path: Path
+    log_path: Path
+    accounts: dict[str, AccountConfig]
+    default_accounts: list[str]
+    default_gpu_order: list[str]
+    interval_sec: int
+    req_timeout_sec: int
+    max_wait_sec: int
+    max_hours: float
+    idle_min: int
+    colab_venv_python: str
+    tunnel: TunnelConfig
+    demand: DemandConfig
+    notify: NotifyConfig
+    workload: WorkloadConfig
+
+    def ready_accounts(self, names: list[str] | None = None) -> list[str]:
+        pool = names if names is not None else self.default_accounts
+        return [a for a in pool if a in self.accounts and self.accounts[a].adc_path.is_file()]
+
+
+def resolve_config_path(raw: str | None = None) -> Path:
+    if raw:
+        p = expand_path(raw)
+        assert p is not None
+        return p
+    env_p = os.environ.get("COLAB_HUNTER_CONFIG", "").strip()
+    if env_p:
+        p = expand_path(env_p)
+        assert p is not None
+        return p
+    for cand in DEFAULT_CONFIG_CANDIDATES:
+        if cand.is_file():
+            return cand.resolve()
+    return DEFAULT_CONFIG_CANDIDATES[0].resolve()
+
+
+def load_config(raw_path: str | None = None) -> HunterConfig:
+    cfg_path = resolve_config_path(raw_path)
+    if not cfg_path.is_file():
+        raise FileNotFoundError(
+            f"Config file not found: {cfg_path}\n"
+            "Copy config.example.json to config.json and customize your account slots."
+        )
+    data: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    state_dir = expand_path(data.get("state_dir") or "~/.config/colab-gpu-hunter")
+    assert state_dir is not None
+    pid_path = expand_path(data.get("pid_path")) or (state_dir / "hunter.pid")
+    log_path = expand_path(data.get("log_path")) or (state_dir / "hunter.log")
+
+    raw_accounts = data.get("accounts") or {}
+    if not isinstance(raw_accounts, dict) or not raw_accounts:
+        raise ValueError("Config must define at least one entry under 'accounts'.")
+
+    accounts: dict[str, AccountConfig] = {}
+    for name, item in raw_accounts.items():
+        if not isinstance(item, dict):
+            continue
+        adc = expand_path(item.get("adc_path") or f"~/.config/gcloud-{name}/application_default_credentials.json")
+        ccfg = expand_path(item.get("colab_config_path") or f"~/.config/colab-cli/{name}.json")
+        assert adc is not None and ccfg is not None
+        accounts[name] = AccountConfig(
+            name=name,
+            label=str(item.get("label") or name),
+            adc_path=adc,
+            colab_config_path=ccfg,
+        )
+
+    defaults = data.get("defaults") or {}
+    raw_def_accts = defaults.get("accounts") or list(accounts.keys())
+    if isinstance(raw_def_accts, str):
+        default_accounts = [x.strip() for x in raw_def_accts.split(",") if x.strip()]
+    else:
+        default_accounts = [str(x).strip() for x in raw_def_accts if str(x).strip()]
+
+    raw_order = defaults.get("gpu_order") or ["G4", "A100", "L4"]
+    if isinstance(raw_order, str):
+        default_gpu_order = [x.strip().upper() for x in raw_order.split(",") if x.strip()]
+    else:
+        default_gpu_order = [str(x).strip().upper() for x in raw_order if str(x).strip()]
+
+    t_raw = data.get("tunnel") or {}
+    tunnel = TunnelConfig(
+        enabled=bool(t_raw.get("enabled", False)),
+        vps_host=str(t_raw.get("vps_host") or "").strip(),
+        vps_ssh_alias=str(t_raw.get("vps_ssh_alias") or "").strip(),
+        vps_user=str(t_raw.get("vps_user") or "").strip(),
+        tunnel_key_path=expand_path(t_raw.get("tunnel_key_path")),
+        remote_port=int(t_raw.get("remote_port", 18942)),
+        local_port=int(t_raw.get("local_port", 18080)),
+        extra_forwards=list(t_raw.get("extra_forwards") or []),
+        public_probe_url=str(t_raw.get("public_probe_url") or "").strip(),
+        public_probe_header=str(t_raw.get("public_probe_header") or "").strip(),
+        public_probe_expect=str(t_raw.get("public_probe_expect") or "").strip(),
+    )
+
+    d_raw = data.get("demand") or {}
+    demand = DemandConfig(
+        enabled=bool(d_raw.get("enabled", False)),
+        status_url=str(d_raw.get("status_url") or "").strip(),
+        vps_ssh_alias=str(d_raw.get("vps_ssh_alias") or tunnel.vps_ssh_alias).strip(),
+        local_status_port=int(d_raw.get("local_status_port", 18940)),
+        poll_sec=int(d_raw.get("poll_sec", 20)),
+    )
+
+    n_raw = data.get("notify") or {}
+    notify = NotifyConfig(
+        macos_native=bool(n_raw.get("macos_native", True)),
+        telegram_enabled=bool(n_raw.get("telegram_enabled", False)),
+        telegram_env_path=expand_path(n_raw.get("telegram_env_path")),
+        telegram_action_label=str(n_raw.get("telegram_action_label") or "").strip(),
+        telegram_action_url=str(n_raw.get("telegram_action_url") or "").strip(),
+        telegram_vps_relay_alias=str(n_raw.get("telegram_vps_relay_alias") or "").strip(),
+    )
+
+    w_raw = data.get("workload") or {}
+    custom_p = expand_path(w_raw.get("custom_script_path"))
+    if custom_p and not custom_p.is_absolute():
+        custom_p = (cfg_path.parent / custom_p).resolve()
+    workload = WorkloadConfig(
+        kind=str(w_raw.get("kind") or "noop").strip().lower(),
+        session_name=str(w_raw.get("session_name") or "colab-gpu-worker").strip(),
+        health_url=str(w_raw.get("health_url") or f"http://127.0.0.1:{tunnel.local_port}/health").strip(),
+        api_key_path=expand_path(w_raw.get("api_key_path")),
+        custom_script_path=custom_p,
+        llama_release_tag=str(w_raw.get("llama_release_tag") or "b13044").strip(),
+        llama_model_id=str(w_raw.get("llama_model_id") or "local-llm").strip(),
+        llama_gguf_files=list(w_raw.get("llama_gguf_files") or []),
+        llama_gguf_entry=str(w_raw.get("llama_gguf_entry") or "").strip(),
+        llama_mmproj=str(w_raw.get("llama_mmproj") or "").strip(),
+        extra_env={str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()},
+    )
+
+    return HunterConfig(
+        config_path=cfg_path,
+        state_dir=state_dir,
+        pid_path=pid_path,
+        log_path=log_path,
+        accounts=accounts,
+        default_accounts=default_accounts,
+        default_gpu_order=default_gpu_order,
+        interval_sec=int(defaults.get("interval_sec", 180)),
+        req_timeout_sec=int(defaults.get("req_timeout_sec", 150)),
+        max_wait_sec=int(defaults.get("max_wait_sec", 0)),
+        max_hours=float(defaults.get("max_hours", 8.0)),
+        idle_min=int(defaults.get("idle_min", 0)),
+        colab_venv_python=str(data.get("colab_venv_python") or "").strip(),
+        tunnel=tunnel,
+        demand=demand,
+        notify=notify,
+        workload=workload,
+    )

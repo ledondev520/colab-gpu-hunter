@@ -1,0 +1,71 @@
+{
+  "state_dir": "~/.config/colab-gpu-hunter",
+  "colab_venv_python": "",
+  "accounts": {
+    "acc1": {
+      "label": "Account 1",
+      "adc_path": "~/.config/gcloud-acc1/application_default_credentials.json",
+      "colab_config_path": "~/.config/colab-cli/acc1.json"
+    },
+    "acc2": {
+      "label": "Account 2",
+      "adc_path": "~/.config/gcloud-acc2/application_default_credentials.json",
+      "colab_config_path": "~/.config/colab-cli/acc2.json"
+    },
+    "acc3": {
+      "label": "Account 3",
+      "adc_path": "~/.config/gcloud-acc3/application_default_credentials.json",
+      "colab_config_path": "~/.config/colab-cli/acc3.json"
+    }
+  },
+  "defaults": {
+    "accounts": ["acc1", "acc2", "acc3"],
+    "gpu_order": ["G4", "A100", "L4"],
+    "interval_sec": 180,
+    "req_timeout_sec": 150,
+    "max_wait_sec": 0,
+    "max_hours": 8.0,
+    "idle_min": 0
+  },
+  "workload": {
+    "kind": "noop",
+    "session_name": "colab-gpu-worker",
+    "health_url": "http://127.0.0.1:18080/health",
+    "api_key_path": "",
+    "custom_script_path": "examples/custom_workload.sh",
+    "llama_release_tag": "b13044",
+    "llama_model_id": "local-llm",
+    "llama_gguf_files": [],
+    "llama_gguf_entry": "",
+    "llama_mmproj": "",
+    "extra_env": {}
+  },
+  "tunnel": {
+    "enabled": false,
+    "vps_host": "YOUR_VPS_IP",
+    "vps_ssh_alias": "your-vps",
+    "vps_user": "tunneluser",
+    "tunnel_key_path": "~/.config/colab-gpu-hunter/tunnel_ed25519",
+    "remote_port": 18942,
+    "local_port": 18080,
+    "extra_forwards": [],
+    "public_probe_url": "",
+    "public_probe_header": "X-Backend",
+    "public_probe_expect": "colab"
+  },
+  "demand": {
+    "enabled": false,
+    "status_url": "https://example.com/api/status",
+    "vps_ssh_alias": "",
+    "local_status_port": 18940,
+    "poll_sec": 20
+  },
+  "notify": {
+    "macos_native": true,
+    "telegram_enabled": false,
+    "telegram_env_path": "~/.config/colab-gpu-hunter/telegram.env",
+    "telegram_action_label": "",
+    "telegram_action_url": "",
+    "telegram_vps_relay_alias": ""
+  }
+}

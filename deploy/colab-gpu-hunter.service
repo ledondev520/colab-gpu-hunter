@@ -1,0 +1,16 @@
+[Unit]
+Description=Multi-Account Google Colab GPU Hunter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/colab-gpu-hunter
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -m colab_hunter --config /opt/colab-gpu-hunter/config.json hunt
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
