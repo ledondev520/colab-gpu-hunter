@@ -67,5 +67,19 @@
     "telegram_action_label": "",
     "telegram_action_url": "",
     "telegram_vps_relay_alias": ""
+  },
+  "gcp": {
+    "project_id": "YOUR_GCP_PROJECT_ID",
+    "billing_account_id": "",
+    "region": "us-central1",
+    "gcloud_config_dir": "~/.config/gcloud-acc1",
+    "cloudrun_service": "colab-fallback-llm",
+    "cloudrun_gpu_type": "nvidia-l4",
+    "hourly_rate_usd": 0,
+    "monthly_credit_usd": 100.0,
+    "warn_usd": 15.0,
+    "hard_stop_usd": 5.0,
+    "credit_claim_day": 1,
+    "guard_conf_path": "/etc/colab-gpu-hunter/cr_guard.conf"
   }
 }

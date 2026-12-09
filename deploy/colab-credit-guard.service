@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly GCP Credit Guard and Cloud Run Circuit-Breaker
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/colab-gpu-hunter
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m colab_hunter --config /opt/colab-gpu-hunter/config.json credit-guard --daily

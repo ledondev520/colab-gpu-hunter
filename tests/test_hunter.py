@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import json
 import tempfile
 import unittest
@@ -12,6 +13,15 @@ from colab_hunter.cli import build_parser
 from colab_hunter.colab_client import parse_usage_output
 from colab_hunter.config import load_config
 from colab_hunter.demand import fmt_age, is_demand_active, load_telegram_creds, parse_activity_json
+from colab_hunter.gcp import (
+    apply_guard_conf,
+    billing_links,
+    estimate_cost_usd,
+    evaluate_credit_guard,
+    is_guard_tripped,
+    resolve_hourly_rate,
+    run_credit_reminder,
+)
 from colab_hunter.workloads import build_probe_script, build_remote_bootstrap_py
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +35,8 @@ class TestConfigAndParsing(unittest.TestCase):
         self.assertEqual(cfg.workload.kind, "noop")
         self.assertFalse(cfg.tunnel.enabled)
         self.assertFalse(cfg.demand.enabled)
+        self.assertEqual(cfg.gcp.region, "us-central1")
+        self.assertEqual(cfg.gcp.credit_claim_day, 1)
 
     def test_parse_usage_output(self):
         sample = "Current balance: 142.50\nUsage rate: 5.25\nActive assignments: 1\n"
@@ -53,15 +65,70 @@ class TestConfigAndParsing(unittest.TestCase):
             self.assertEqual(load_telegram_creds(p), ("tok_123", "999"))
 
 
+class TestGcpCreditGuardAndReminder(unittest.TestCase):
+    def test_rates_and_links(self):
+        cfg = load_config(str(REPO_ROOT / "config.example.json"))
+        self.assertAlmostEqual(resolve_hourly_rate(cfg.gcp), 0.96)
+        self.assertAlmostEqual(estimate_cost_usd(3600, 3.19), 3.19)
+        links = billing_links("012345-ABCDEF-678901", "demo-proj")
+        self.assertIn("developers.google.com/profile", links["developer_credits"])
+        self.assertIn("012345-ABCDEF-678901/credits/all", links["billing_credits"])
+
+    def test_guard_conf_trip_and_resume(self):
+        with tempfile.TemporaryDirectory() as td:
+            conf = Path(td) / "cr_guard.conf"
+            self.assertFalse(is_guard_tripped(conf))
+            self.assertTrue(apply_guard_conf(conf, trip=True, reload_nginx=False))
+            self.assertTrue(is_guard_tripped(conf))
+            self.assertFalse(apply_guard_conf(conf, trip=True, reload_nginx=False))
+            self.assertTrue(apply_guard_conf(conf, trip=False, reload_nginx=False))
+            self.assertFalse(is_guard_tripped(conf))
+
+    def test_credit_reminder_day_gate_and_dedup(self):
+        cfg = load_config(str(REPO_ROOT / "config.example.json"))
+        with tempfile.TemporaryDirectory() as td:
+            cfg.state_dir = Path(td)
+            cfg.notify.macos_native = False
+            cfg.notify.telegram_enabled = False
+            cfg.gcp.credit_claim_day = 5
+            early = dt.datetime(2026, 6, 3, 9, 30, tzinfo=dt.timezone.utc)
+            r0 = run_credit_reminder(cfg, now_override=early)
+            self.assertFalse(r0["sent"])
+            self.assertEqual(r0["reason"], "before_claim_day_5")
+
+            on_day = dt.datetime(2026, 6, 5, 9, 30, tzinfo=dt.timezone.utc)
+            r1 = run_credit_reminder(cfg, now_override=on_day)
+            self.assertTrue(r1["sent"])
+            self.assertEqual(r1["ym"], "2026-06")
+
+            r2 = run_credit_reminder(cfg, now_override=on_day)
+            self.assertFalse(r2["sent"])
+            self.assertEqual(r2["reason"], "already_sent_for_2026-06")
+
+            r3 = run_credit_reminder(cfg, force=True, dry_run=True, now_override=on_day)
+            self.assertTrue(r3["dry_run"])
+            self.assertIn("developers.google.com/profile", r3["message"])
+
+    def test_credit_guard_manual_trip_resume(self):
+        cfg = load_config(str(REPO_ROOT / "config.example.json"))
+        with tempfile.TemporaryDirectory() as td:
+            cfg.state_dir = Path(td)
+            cfg.gcp.project_id = ""
+            cfg.gcp.guard_conf_path = Path(td) / "cr_guard.conf"
+            cfg.notify.macos_native = False
+            res_trip = evaluate_credit_guard(cfg, force_trip=True, dry_run=True)
+            self.assertEqual(res_trip["action"], "tripped")
+            res_eval = evaluate_credit_guard(cfg, dry_run=True)
+            self.assertTrue(res_eval["ok"])
+            self.assertAlmostEqual(res_eval["est_remaining_usd"], 100.0)
+
+
 class TestWorkloadsAndCli(unittest.TestCase):
     def test_bootstrap_and_probe_valid_python_all_kinds(self):
         cfg = load_config(str(REPO_ROOT / "config.example.json"))
-        # 1. noop without tunnel
-        code_noop = build_remote_bootstrap_py(cfg)
-        ast.parse(code_noop)
+        ast.parse(build_remote_bootstrap_py(cfg))
         ast.parse(build_probe_script(cfg))
 
-        # 2. custom_script with tunnel
         with tempfile.TemporaryDirectory() as td:
             key_p = Path(td) / "tun_key"
             key_p.write_text("DUMMY_KEY_FOR_TEST\n", encoding="utf-8")
@@ -71,16 +138,13 @@ class TestWorkloadsAndCli(unittest.TestCase):
             cfg.tunnel.vps_host = "198.51.100.10"
             cfg.tunnel.vps_user = "tunneluser"
             cfg.tunnel.tunnel_key_path = key_p
-            code_custom = build_remote_bootstrap_py(cfg)
-            ast.parse(code_custom)
+            ast.parse(build_remote_bootstrap_py(cfg))
             ast.parse(build_probe_script(cfg))
 
-            # 3. llama_cpp
             cfg.workload.kind = "llama_cpp"
             cfg.workload.llama_gguf_entry = "model.gguf"
             cfg.workload.llama_gguf_files = [{"url": "https://example.com/model.gguf", "filename": "model.gguf"}]
-            code_llama = build_remote_bootstrap_py(cfg)
-            ast.parse(code_llama)
+            ast.parse(build_remote_bootstrap_py(cfg))
             ast.parse(build_probe_script(cfg))
 
     def test_cli_parser_commands(self):
@@ -90,6 +154,9 @@ class TestWorkloadsAndCli(unittest.TestCase):
             ["status"],
             ["stop"],
             ["test-notify"],
+            ["gcp-check", "--hours", "12", "--json"],
+            ["credit-remind", "--force", "--dry-run"],
+            ["credit-guard", "--dry-run", "--daily"],
             ["hunt", "--order", "G4,A100", "--once", "--idle-min", "45"],
             ["start", "--accounts", "acc1,acc2", "--max-hours", "6"],
         ):

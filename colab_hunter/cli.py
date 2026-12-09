@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ from .demand import (
     send_telegram_alert,
     wait_for_demand,
 )
+from .gcp import evaluate_credit_guard, run_credit_reminder, run_gcp_check
 from .workloads import (
     build_probe_script,
     build_remote_bootstrap_py,
@@ -535,6 +537,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="Stop background daemon and release active/orphan Colab GPUs")
     sub.add_parser("doctor", help="Check dependencies, account ADC files, and config validity")
     sub.add_parser("test-notify", help="Send a test notification via configured channels")
+
+    p_gcp = sub.add_parser("gcp-check", help="Inspect gcloud CLI, billing links, and Cloud Run GPU fallback spend")
+    p_gcp.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24)")
+    p_gcp.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
+    p_rem = sub.add_parser("credit-remind", help="Send monthly Google Developer Program GCP credit claim reminder")
+    p_rem.add_argument("--force", action="store_true", help="Send immediately regardless of date or monthly dedup")
+    p_rem.add_argument("--dry-run", action="store_true", help="Preview message without sending")
+
+    p_grd = sub.add_parser("credit-guard", help="Check monthly GCP credit budget and trip/resume Cloud Run fallback")
+    p_grd.add_argument("--dry-run", action="store_true", help="Read-only check without modifying Nginx or sending alerts")
+    p_grd.add_argument("--daily", action="store_true", help="Send daily budget summary notification")
+    p_grd.add_argument("--trip", action="store_true", help="Manually pause Cloud Run fallback (Colab tunnel unaffected)")
+    p_grd.add_argument("--resume", action="store_true", help="Resume Cloud Run fallback after monthly credit renewal")
     return ap
 
 
@@ -575,6 +591,19 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.notify.telegram_enabled:
             ok = send_telegram_alert("[colab-gpu-hunter] Telegram alert channel check succeeded.", cfg.notify, log_fn=log)
             return 0 if ok else 1
+        return 0
+    if args.cmd == "gcp-check":
+        return run_gcp_check(cfg, hours=args.hours, as_json=args.as_json)
+    if args.cmd == "credit-remind":
+        res = run_credit_reminder(cfg, force=args.force, dry_run=args.dry_run, log_fn=log)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "credit-guard":
+        res = evaluate_credit_guard(
+            cfg, dry_run=args.dry_run, daily=args.daily,
+            force_trip=args.trip, force_resume=args.resume, log_fn=log,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     _apply_defaults(cfg, args)
     if args.cmd == "start":

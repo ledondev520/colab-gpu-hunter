@@ -95,6 +95,22 @@ class NotifyConfig:
 
 
 @dataclass
+class GcpConfig:
+    project_id: str = ""
+    billing_account_id: str = ""
+    region: str = "us-central1"
+    gcloud_config_dir: Path | None = None
+    cloudrun_service: str = "colab-fallback-llm"
+    cloudrun_gpu_type: str = "nvidia-l4"
+    hourly_rate_usd: float = 0.0
+    monthly_credit_usd: float = 100.0
+    warn_usd: float = 15.0
+    hard_stop_usd: float = 5.0
+    credit_claim_day: int = 1
+    guard_conf_path: Path | None = None
+
+
+@dataclass
 class WorkloadConfig:
     kind: str = "noop"
     session_name: str = "colab-gpu-worker"
@@ -128,6 +144,7 @@ class HunterConfig:
     demand: DemandConfig
     notify: NotifyConfig
     workload: WorkloadConfig
+    gcp: GcpConfig = field(default_factory=GcpConfig)
 
     def ready_accounts(self, names: list[str] | None = None) -> list[str]:
         pool = names if names is not None else self.default_accounts
@@ -247,6 +264,22 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         extra_env={str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()},
     )
 
+    g_raw = data.get("gcp") or {}
+    gcp = GcpConfig(
+        project_id=str(g_raw.get("project_id") or "").strip(),
+        billing_account_id=str(g_raw.get("billing_account_id") or "").strip(),
+        region=str(g_raw.get("region") or "us-central1").strip(),
+        gcloud_config_dir=expand_path(g_raw.get("gcloud_config_dir")),
+        cloudrun_service=str(g_raw.get("cloudrun_service") or "colab-fallback-llm").strip(),
+        cloudrun_gpu_type=str(g_raw.get("cloudrun_gpu_type") or "nvidia-l4").strip(),
+        hourly_rate_usd=float(g_raw.get("hourly_rate_usd") or 0.0),
+        monthly_credit_usd=float(g_raw.get("monthly_credit_usd", 100.0)),
+        warn_usd=float(g_raw.get("warn_usd", 15.0)),
+        hard_stop_usd=float(g_raw.get("hard_stop_usd", 5.0)),
+        credit_claim_day=int(g_raw.get("credit_claim_day", 1)),
+        guard_conf_path=expand_path(g_raw.get("guard_conf_path")),
+    )
+
     return HunterConfig(
         config_path=cfg_path,
         state_dir=state_dir,
@@ -265,4 +298,5 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         demand=demand,
         notify=notify,
         workload=workload,
+        gcp=gcp,
     )
