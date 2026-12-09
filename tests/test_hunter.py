@@ -147,6 +147,11 @@ class TestWorkloadsAndCli(unittest.TestCase):
             ast.parse(build_remote_bootstrap_py(cfg))
             ast.parse(build_probe_script(cfg))
 
+            # Reject shell metacharacters in tunnel host/user
+            cfg.tunnel.vps_host = "198.51.100.10; rm -rf /"
+            with self.assertRaises(ValueError):
+                build_remote_bootstrap_py(cfg)
+
     def test_cli_parser_commands(self):
         parser = build_parser()
         for argv in (

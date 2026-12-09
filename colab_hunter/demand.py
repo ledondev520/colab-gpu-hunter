@@ -121,10 +121,16 @@ def send_notify(
     log_fn: Callable[[str], None] = print,
 ) -> None:
     if notify_cfg.macos_native and sys.platform == "darwin":
-        t = title.replace('"', '\\"')
-        m = message.replace('"', '\\"')
         subprocess.run(
-            ["osascript", "-e", f'display notification "{m}" with title "{t}"'],
+            [
+                "osascript",
+                "-e", "on run argv",
+                "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e", "end run",
+                "--",
+                str(title),
+                str(message),
+            ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,

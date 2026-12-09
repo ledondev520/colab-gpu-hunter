@@ -60,6 +60,7 @@ Colab 在线时自动缩零（$0/h），Colab 换卡或休眠期间由 Nginx 自
 ```bash
 PROJECT_ID=YOUR_GCP_PROJECT_ID \
 GPU_TYPE=nvidia-l4 \
+API_KEY="$(openssl rand -hex 24)" \
 MODEL_URL=https://huggingface.co/.../model.gguf \
 ./deploy/cloudrun/deploy_cloudrun_fallback.sh
 ```
@@ -78,4 +79,8 @@ MODEL_URL=https://huggingface.co/.../model.gguf \
 | `python3 -m colab_hunter credit-remind` | 每月自动去重触发 Developer 赠金领取通知 |
 | `python3 -m colab_hunter credit-guard --daily` | 每日赠金巡检，触达阈值自动熔断 Cloud Run 兜底 |
 
-> 提示：`.gitignore` 已忽略 `config.json`、`*.env` 与密钥；请保持 `interval_sec >= 180` 并遵守 Google Colab 与 GCP 服务条款。测试命令：`python3 -m unittest discover -s tests -v`。
+## 免责声明与安全须知
+
+- **合规风险**：本项目仅用于个人学习与研发测试；多账号自动化调度、反向隧道对外提供服务或高频轮询可能触及 Google Colab / GCP 服务条款并引发运行时回收或账号受限风险，请自行评估并遵守平台条款。
+- **费用与安全**：`credit-guard` 仅作辅助估算，请同时在 GCP 控制台开启官方预算预警；切勿提交 `config.json` / ADC / 私钥，部署 Cloud Run 务必保留 `API_KEY` 或 `REQUIRE_IAM=1`。完整条款见 [DISCLAIMER.md](DISCLAIMER.md)。
+- **测试**：`python3 -m unittest discover -s tests -v`

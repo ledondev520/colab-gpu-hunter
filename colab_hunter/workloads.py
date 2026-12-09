@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import time
 import urllib.request
 from pathlib import Path
 
 from .config import HunterConfig, TunnelConfig
+
+_SAFE_SSH_TOKEN = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 
 def _build_tunnel_forwards(tunnel: TunnelConfig) -> list[tuple[int, int]]:
@@ -38,6 +41,8 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
             raise FileNotFoundError(f"SSH tunnel key not found: {tun.tunnel_key_path}")
         if not tun.vps_host or not tun.vps_user:
             raise ValueError("tunnel.vps_host and tunnel.vps_user are required when tunnel.enabled=true")
+        if not _SAFE_SSH_TOKEN.match(tun.vps_host) or not _SAFE_SSH_TOKEN.match(tun.vps_user):
+            raise ValueError("Invalid characters in tunnel.vps_host or tunnel.vps_user")
         tun_key_b64 = base64.b64encode(tun.tunnel_key_path.read_bytes()).decode("ascii")
 
     custom_b64 = ""
@@ -76,12 +81,17 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
     spec_json = json.dumps(spec)
 
     return f"""
-import base64, collections, glob, json, os, shutil, subprocess, threading, time, urllib.request
+import base64, collections, glob, json, os, shlex, shutil, subprocess, threading, time, urllib.request
 
 SPEC = json.loads({spec_json!r})
 T0 = time.time()
 STAGE = {{"name": "init"}}
 HB_STOP = threading.Event()
+
+def write_secret(path, raw_bytes):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(raw_bytes)
 
 def _hb():
     while not HB_STOP.wait(10):
@@ -135,8 +145,7 @@ def wait_health(url, proc=None, timeout_sec=300):
 try:
     API_KEY = base64.b64decode(SPEC["api_key_b64"]).decode("utf-8").strip() if SPEC["api_key_b64"] else ""
     if API_KEY:
-        open("/tmp/cgh_api_key", "w").write(API_KEY)
-        os.chmod("/tmp/cgh_api_key", 0o600)
+        write_secret("/tmp/cgh_api_key", API_KEY.encode("utf-8"))
 
     gpu = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
@@ -256,15 +265,15 @@ try:
 
     if SPEC["tunnel_enabled"]:
         STAGE["name"] = "starting-tunnel"
-        open("/tmp/cgh_tun_key", "wb").write(base64.b64decode(SPEC["tunnel_key_b64"]))
-        os.chmod("/tmp/cgh_tun_key", 0o600)
-        fwd_flags = " ".join(f"-R 127.0.0.1:{{rp}}:127.0.0.1:{{lp}}" for rp, lp in SPEC["forwards"])
+        write_secret("/tmp/cgh_tun_key", base64.b64decode(SPEC["tunnel_key_b64"]))
+        fwd_flags = " ".join(f"-R 127.0.0.1:{{int(rp)}}:127.0.0.1:{{int(lp)}}" for rp, lp in SPEC["forwards"])
+        ssh_target = shlex.quote(f"{{SPEC['vps_user']}}@{{SPEC['vps_host']}}")
         tun_script = (
             "#!/usr/bin/env bash\\n"
             "while true; do\\n"
             "  ssh -N -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
             "-o ServerAliveInterval=20 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes "
-            f"-i /tmp/cgh_tun_key {{fwd_flags}} {{SPEC['vps_user']}}@{{SPEC['vps_host']}}\\n"
+            f"-i /tmp/cgh_tun_key {{fwd_flags}} {{ssh_target}}\\n"
             "  sleep 3\\n"
             "done\\n"
         )

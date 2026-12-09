@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -14,6 +15,8 @@ from typing import Callable
 
 from .config import GcpConfig, HunterConfig
 from .demand import send_notify, send_telegram_alert
+
+_SAFE_LABEL = re.compile(r"[^A-Za-z0-9._-]")
 
 # Reference Cloud Run GPU hourly rates (us-central1, no zonal redundancy)
 GPU_HOURLY_RATES_USD = {
@@ -92,8 +95,9 @@ def query_cloudrun_billable_seconds(
     span = max(60, int((end_utc - start_utc).total_seconds()))
     period = 300 if span <= 7 * 86400 else 3600
     filt = 'metric.type="run.googleapis.com/container/billable_instance_time"'
-    if service_name:
-        filt += f' AND resource.labels.service_name="{service_name}"'
+    clean_svc = _SAFE_LABEL.sub("", service_name or "")
+    if clean_svc:
+        filt += f' AND resource.labels.service_name="{clean_svc}"'
     params = urllib.parse.urlencode(
         {
             "filter": filt,
@@ -125,8 +129,9 @@ def query_cloudrun_live_instances(token: str, project_id: str, service_name: str
     now = dt.datetime.now(dt.timezone.utc)
     start = now - dt.timedelta(minutes=20)
     filt = 'metric.type="run.googleapis.com/container/instance_count"'
-    if service_name:
-        filt += f' AND resource.labels.service_name="{service_name}"'
+    clean_svc = _SAFE_LABEL.sub("", service_name or "")
+    if clean_svc:
+        filt += f' AND resource.labels.service_name="{clean_svc}"'
     params = urllib.parse.urlencode(
         {
             "filter": filt,

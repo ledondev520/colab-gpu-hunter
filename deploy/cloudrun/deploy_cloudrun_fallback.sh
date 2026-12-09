@@ -24,13 +24,19 @@ MODEL_ID="${MODEL_ID:-fallback-llm}"
 MODEL_URL="${MODEL_URL:-}"
 GCS_BUCKET="${GCS_BUCKET:-}"
 API_KEY="${API_KEY:-}"
+REQUIRE_IAM="${REQUIRE_IAM:-0}"
 
 if [[ -z "$PROJECT_ID" ]]; then
-  echo "Usage: PROJECT_ID=your-project MODEL_URL=https://.../model.gguf $0"
+  echo "Usage: PROJECT_ID=your-project MODEL_URL=https://.../model.gguf API_KEY=strong-secret $0"
   exit 1
 fi
 if [[ -z "$MODEL_URL" && -z "$GCS_BUCKET" ]]; then
   echo "Error: set either MODEL_URL or GCS_BUCKET."
+  exit 1
+fi
+if [[ "$REQUIRE_IAM" != "1" && -z "$API_KEY" ]]; then
+  echo "Error: refusing to deploy an unauthenticated public GPU endpoint without API_KEY."
+  echo "Set API_KEY=<strong-random-token> (recommended) or REQUIRE_IAM=1 (IAM-only auth)."
   exit 1
 fi
 
@@ -63,8 +69,13 @@ DEPLOY_ARGS=(
   --min-instances=0 --max-instances=1
   --concurrency=8 --timeout=300
   --set-env-vars="$ENV_STR"
-  --allow-unauthenticated
 )
+
+if [[ "$REQUIRE_IAM" == "1" ]]; then
+  DEPLOY_ARGS+=(--no-allow-unauthenticated)
+else
+  DEPLOY_ARGS+=(--allow-unauthenticated)
+fi
 
 if [[ -n "$GCS_BUCKET" ]]; then
   DEPLOY_ARGS+=(

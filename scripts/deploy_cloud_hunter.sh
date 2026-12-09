@@ -51,6 +51,7 @@ ssh "$TARGET" "sudo mkdir -p '${REMOTE_DIR}' && sudo chown -R \$(id -un):\$(id -
 rsync -az --delete \
   --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
   "${REPO_DIR}/" "${TARGET}:${REMOTE_DIR}/"
+ssh "$TARGET" "chmod 600 '${REMOTE_DIR}/config.json'"
 
 echo "=== 2. Syncing isolated Google ADC credentials (if present locally) ==="
 for d in "${HOME}"/.config/gcloud-*; do
@@ -75,6 +76,7 @@ if ! command -v colab >/dev/null 2>&1; then
 fi
 
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/colab-gpu-hunter"
+chmod 700 "$HOME/.config/colab-gpu-hunter"
 for unit in colab-gpu-hunter.service colab-credit-guard.service colab-credit-guard.timer colab-credit-remind.service colab-credit-remind.timer; do
   sed "s|/opt/colab-gpu-hunter|${REMOTE_DIR}|g" "${REMOTE_DIR}/deploy/${unit}" > "$HOME/.config/systemd/user/${unit}"
 done
