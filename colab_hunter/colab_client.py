@@ -1,11 +1,14 @@
-"""Subprocess wrapper around google-colab-cli with orphan adoption and cleanup."""
+"""Subprocess wrapper around google-colab-cli for named session management."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
@@ -18,7 +21,7 @@ class ColabClient:
     def __init__(self, cfg: HunterConfig, log_fn: Callable[[str], None] = print):
         self.cfg = cfg
         self.log = log_fn
-        self.colab_bin, self.venv_py = discover_colab_binaries(cfg.colab_venv_python)
+        self.colab_bin, _ = discover_colab_binaries(cfg.colab_venv_python)
 
     def build_env(self, acct: AccountConfig, req_timeout: int = 40) -> dict[str, str]:
         env = os.environ.copy()
@@ -79,82 +82,65 @@ class ColabClient:
         rc, out = self.run(acct_name, ["usage"], timeout=30)
         return parse_usage_output(rc, out)
 
-    def adopt_or_clean_orphan(
-        self,
-        acct_name: str,
-        session_name: str,
-        wanted_gpus: list[str] | None = None,
-        unassign_all: bool = False,
-    ) -> dict | None:
-        """Inspect remote Colab assignments via colab_cli API.
-
-        - When unassign_all=False: adopts an orphaned GPU matching wanted_gpus into session_name.
-        - When unassign_all=True: unassigns all untracked server-side assignments to prevent CU burn.
-        """
-        if not self.venv_py or not self.venv_py.is_file():
-            return None
-        acct = self.cfg.accounts[acct_name]
-        helper = (
-            "import json, sys\n"
-            "from colab_cli.auth import AuthProvider\n"
-            "from colab_cli.common import state\n"
-            "from colab_cli.state import SessionState\n"
-            "state.auth_provider = AuthProvider.ADC\n"
-            "state.config_path = sys.argv[1]\n"
-            "sess_name = sys.argv[2]\n"
-            "wanted = json.loads(sys.argv[3])\n"
-            "unassign_all = sys.argv[4] == '1'\n"
-            "local_s, assigns = state.sync_sessions()\n"
-            "tracked = {s.endpoint: n for n, s in local_s.items()}\n"
-            "out = {'adopted': None, 'cleaned': []}\n"
-            "if unassign_all:\n"
-            "    for a in assigns:\n"
-            "        if a.endpoint not in tracked:\n"
-            "            try:\n"
-            "                state.client.unassign(a.endpoint)\n"
-            "                out['cleaned'].append({'endpoint': a.endpoint, 'gpu': a.accelerator.value})\n"
-            "            except Exception:\n"
-            "                pass\n"
-            "    print(json.dumps(out)); sys.exit(0)\n"
-            "for a in assigns:\n"
-            "    gpu = a.accelerator.value.upper()\n"
-            "    if a.endpoint in tracked and tracked[a.endpoint] != sess_name:\n"
-            "        continue\n"
-            "    if wanted and gpu not in wanted:\n"
-            "        continue\n"
-            "    info = a.runtime_proxy_info\n"
-            "    s = SessionState(\n"
-            "        name=sess_name, token=info.token, url=info.url, endpoint=a.endpoint,\n"
-            "        token_expires_at=info.expires_at(), variant=a.variant.name,\n"
-            "        accelerator=gpu, machine_shape=a.machine_shape.name,\n"
-            "    )\n"
-            "    state.store.add(s)\n"
-            "    out['adopted'] = {'endpoint': a.endpoint, 'gpu': gpu}\n"
-            "    break\n"
-            "print(json.dumps(out))\n"
-        )
-        try:
-            r = subprocess.run(
-                [
-                    str(self.venv_py),
-                    "-c",
-                    helper,
-                    str(acct.colab_config_path),
-                    session_name,
-                    json.dumps(wanted_gpus or []),
-                    "1" if unassign_all else "0",
-                ],
-                env=self.build_env(acct, req_timeout=30),
-                capture_output=True,
-                text=True,
-                timeout=40,
-                stdin=subprocess.DEVNULL,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                return json.loads(r.stdout.strip().splitlines()[-1])
-        except Exception as exc:
-            self.log(f"[{acct_name}] Server-side session check error: {exc}")
+    def named_session(self, acct_name: str, session_name: str) -> tuple[str, str] | None:
+        """Return the live endpoint and hardware for an exact local session name."""
+        if not session_name.strip() or session_name == "?":
+            raise ValueError("A distinct Colab session name is required")
+        rc, out = self.run(acct_name, ["sessions"], timeout=35)
+        if rc:
+            raise RuntimeError(f"[{acct_name}] Could not verify current Colab assignments (rc={rc})")
+        rows = re.findall(r"^\[([^\]\n]+)\] (\S+) \| Hardware: ([^|\s]+) \|", out, re.MULTILINE)
+        for name, endpoint, gpu in rows:
+            if name == session_name:
+                return endpoint, gpu.upper()
+        if not rows and "[colab] No active sessions found" not in out:
+            raise RuntimeError(f"[{acct_name}] Unrecognized Colab session listing")
         return None
+
+    def created_endpoint(self, acct_name: str, session_name: str) -> str:
+        """The CLI writes this mapping before a successful new command returns."""
+        path = self.cfg.accounts[acct_name].colab_config_path
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))[session_name]
+            endpoint = record["endpoint"]
+            if isinstance(endpoint, str) and endpoint.strip():
+                return endpoint
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        live = self.named_session(acct_name, session_name)
+        if live:
+            return live[0]
+        raise RuntimeError(f"[{acct_name}] Cannot identify the endpoint of {session_name!r}; check colab sessions")
+
+    def release_endpoint(self, acct_name: str, endpoint: str) -> bool:
+        rc, _ = self.run(acct_name, ["stop", "-s", endpoint], timeout=45)
+        if rc:
+            self.log(f"[{acct_name}] Release of {endpoint} was not confirmed (rc={rc}); check colab sessions")
+        return rc == 0
+
+
+def allocation_backoff(output: str, interval: int) -> int | None:
+    """Back off the entire round when Colab reports throttling or unavailability."""
+    backoff_status = re.search(
+        r"\b(?:HTTP(?:/\d(?:\.\d)?| ?Error)?|status(?: code)?)[ :=]+(?:429|503)\b"
+        r"|\bToo Many Requests\b|\b503 (?:Server Error|Service Unavailable)\b",
+        output,
+        re.I,
+    )
+    if not backoff_status:
+        return None
+    delay = max(1, interval)
+    retry = re.search(r"\bRetry-After\s*:\s*([^\r\n]+)", output, re.I)
+    if retry:
+        value = retry.group(1).strip()
+        if re.fullmatch(r"[0-9]{1,12}", value):
+            return max(delay, int(value))
+        try:
+            retry_at = parsedate_to_datetime(value)
+            delay = max(delay, math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return delay
 
 
 def parse_usage_output(rc: int, out: str) -> dict:
