@@ -4,6 +4,18 @@
 
 Hunter 按业务需求申请 Colab GPU、核对已命名的会话，并在达到空闲阈值后释放本次实例。配置了公网探针时，验真成功才报告上线。Cloud Run 可在换卡期间承接请求。
 
+## 千问四 35B 快速开始
+
+同一套 CLI 支持 `stock`（官方 Qwen4-35B-A3B 的 GGUF 量化）和 `heretic`（社区 Heretic v2）。两版都可部署到 Colab G4 或 Cloud Run RTX PRO 6000，都提供 OpenAI 兼容 API。模型权重按指定版本和 SHA-256 下载。
+
+```bash
+git clone https://github.com/ledondev520/colab-gpu-hunter.git
+cd colab-gpu-hunter
+python3 -m colab_hunter qwen4 --help
+```
+
+[Colab 配卡与本机 API](docs/qwen4.md#colab)、[Cloud Run 独立部署](docs/qwen4.md#cloud-run)、[共用域名与自动切换](docs/qwen4.md#共用域名与自动切换)、[Telegram 告警](docs/qwen4.md#telegram-告警)都在同一份指南。Cloud Run 命令默认预览，实际部署加 `--apply`。
+
 ## 1. 安装 CLI（`colab` + `gcloud`）
 
 ```bash
@@ -56,12 +68,12 @@ python3 -m colab_hunter start --order G4 --interval 180 --max-hours 8.0
 ### 申请和释放如何判定
 
 - 建议为 Hunter 配置独立的 `workload.session_name`。重新启动或申请超时后，Hunter 核对 CLI 会话名和 GPU 类型。服务端显示为 `[?]` 的实例需要在 Colab 会话列表中人工核实归属。
-- Colab 返回 HTTP 429 或 503 时，本轮所有槽位一起暂停。CLI 提供 `Retry-After` 时取它与配置间隔的较大值；否则使用 `interval_sec`。
-- 已启动的工作进程遇到短暂公网路由故障时，Hunter 报告路由不可用并定期复验。远端探针无响应时继续观测；连续三次取得明确的健康检查失败结果才按故障释放。正常的空闲和最长运行时间仍然生效。
+- 普通轮询间隔默认在 `interval_sec` 上随机浮动 ±15%，`--jitter 0` 可关闭。收到 HTTP 429 或 503 后暂停所有槽位，等待至少达到原定间隔和服务端 `Retry-After`。
+- 启动未通过时，默认从拿到卡起保留原实例最多 45 分钟，在原实例上最多重试一次。已上线的 llama.cpp 在有生成、排队或探针无法确认时暂停空闲计时。排空后重新计时，释放前再复查一次。明确配置的最长运行时长独立生效。
 
 ## 4. 部署 Cloud Run GPU 零待机兜底（可选）
 
-Colab 在线时自动缩零（$0/h），Colab 换卡或休眠期间由 Nginx 自动切到 Cloud Run 接住流量：
+千问四请使用[新版 Cloud Run 命令](docs/qwen4.md#cloud-run)。以下是原有自定义单文件 GGUF 入口。Cloud Run 最小实例数设置为 0，在有流量时启动。Cloud Build、模型存储和 GPU 实例各有自己的计费。
 
 ```bash
 PROJECT_ID=YOUR_GCP_PROJECT_ID \

@@ -33,9 +33,12 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
     api_key = ""
     if wl.api_key_path and wl.api_key_path.is_file():
         api_key = wl.api_key_path.read_text(encoding="utf-8").strip()
+    if wl.llama_min_vram_mib and not api_key:
+        raise ValueError("The Qwen4 profile requires a readable, non-empty API key file.")
     api_key_b64 = base64.b64encode(api_key.encode("utf-8")).decode("ascii")
 
     tun_key_b64 = ""
+    known_hosts_b64 = ""
     if tun.enabled:
         if not tun.tunnel_key_path or not tun.tunnel_key_path.is_file():
             raise FileNotFoundError(f"SSH tunnel key not found: {tun.tunnel_key_path}")
@@ -44,6 +47,10 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
         if not _SAFE_SSH_TOKEN.match(tun.vps_host) or not _SAFE_SSH_TOKEN.match(tun.vps_user):
             raise ValueError("Invalid characters in tunnel.vps_host or tunnel.vps_user")
         tun_key_b64 = base64.b64encode(tun.tunnel_key_path.read_bytes()).decode("ascii")
+        if tun.known_hosts_path:
+            known_hosts_b64 = base64.b64encode(tun.known_hosts_path.read_bytes()).decode("ascii")
+        if wl.llama_min_vram_mib and not known_hosts_b64:
+            raise ValueError("The Qwen4 reverse tunnel requires an independently verified tunnel.known_hosts_path.")
 
     custom_b64 = ""
     custom_is_py = False
@@ -72,8 +79,10 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
         "llama_gguf_files": wl.llama_gguf_files,
         "llama_gguf_entry": wl.llama_gguf_entry,
         "llama_mmproj": wl.llama_mmproj,
+        "llama_min_vram_mib": wl.llama_min_vram_mib,
         "tunnel_enabled": tun.enabled,
         "tunnel_key_b64": tun_key_b64,
+        "known_hosts_b64": known_hosts_b64,
         "vps_host": tun.vps_host,
         "vps_user": tun.vps_user,
         "forwards": forwards,
@@ -81,9 +90,11 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
     spec_json = json.dumps(spec)
 
     return f"""
-import base64, collections, glob, json, os, shlex, shutil, subprocess, threading, time, urllib.request
+import base64, collections, fcntl, glob, hashlib, json, os, shlex, shutil, subprocess, threading, time, urllib.request
 
 SPEC = json.loads({spec_json!r})
+bootstrap_lock = open("/tmp/cgh-bootstrap.lock", "a")
+fcntl.flock(bootstrap_lock, fcntl.LOCK_EX)
 T0 = time.time()
 STAGE = {{"name": "init"}}
 HB_STOP = threading.Event()
@@ -142,6 +153,16 @@ def wait_health(url, proc=None, timeout_sec=300):
     tail = open("/tmp/cgh_worker.log", errors="replace").read()[-2000:] if os.path.exists("/tmp/cgh_worker.log") else ""
     raise RuntimeError(f"Worker health check timed out after {{timeout_sec}}s ({{url}}):\\n{{tail}}")
 
+def serves_selected_model(key):
+    url = f"http://127.0.0.1:{{SPEC['local_port']}}/v1/models"
+    request = urllib.request.Request(url, headers={{"Authorization": "Bearer " + key}})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            available = json.load(response).get("data", [])
+        return any(model.get("id") == SPEC["llama_model_id"] for model in available)
+    except (OSError, ValueError):
+        return False
+
 try:
     API_KEY = base64.b64decode(SPEC["api_key_b64"]).decode("utf-8").strip() if SPEC["api_key_b64"] else ""
     if API_KEY:
@@ -162,6 +183,21 @@ try:
     print(f"HW_RAM={{ram}}", flush=True)
     print(f"HW_DISK_FREE_GB={{disk.free/1e9:.1f}}", flush=True)
 
+    if vram_mib < SPEC["llama_min_vram_mib"]:
+        raise RuntimeError(f"GPU has {{vram_mib}} MiB; profile requires {{SPEC['llama_min_vram_mib']}} MiB")
+
+    if os.path.isfile("/tmp/cgh_bootstrap_ready") and SPEC.get("health_url"):
+        try:
+            with urllib.request.urlopen(SPEC["health_url"], timeout=2) as existing:
+                worker_ready = existing.status == 200
+        except OSError:
+            worker_ready = False
+        tunnel_ready = not SPEC["tunnel_enabled"] or subprocess.run(
+            ["pgrep", "-f", "/tmp/cgh_tun_loop.sh"], stdout=subprocess.DEVNULL,
+        ).returncode == 0
+        if worker_ready and tunnel_ready and (not SPEC["llama_min_vram_mib"] or serves_selected_model(API_KEY)):
+            print("BOOTSTRAP_OK", flush=True)
+            raise SystemExit(0)
     subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker' || true", shell=True)
     time.sleep(1)
 
@@ -232,12 +268,26 @@ try:
             url = item["url"]
             fname = item["filename"]
             dest = f"/content/models/{{fname}}"
-            if not os.path.exists(dest) or os.path.getsize(dest) < 50 * 1024 * 1024:
-                run_cmd(f"download-{{fname[:28]}}", [
+            expected_size = item.get("size")
+            if not os.path.exists(dest) or os.path.getsize(dest) < (expected_size or 50 * 1024 * 1024) or os.path.exists(dest + ".aria2"):
+                cmd = [
                     "aria2c", "-x16", "-s16", "-k16M", "--file-allocation=none",
                     "--continue=true", "--max-tries=5", "--retry-wait=3", "--summary-interval=10",
-                    "-d", "/content/models", "-o", fname, url,
-                ])
+                    "-d", "/content/models", "-o", fname,
+                ]
+                if item.get("sha256"):
+                    cmd.append("--checksum=sha-256=" + item["sha256"])
+                run_cmd(f"download-{{fname[:28]}}", cmd + [url])
+            if expected_size and os.path.getsize(dest) != expected_size:
+                raise RuntimeError(f"Wrong artifact size for {{fname}}")
+            if item.get("sha256"):
+                STAGE["name"] = "verify-artifact"
+                with open(dest, "rb") as artifact:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: artifact.read(8 * 1024 * 1024), b""):
+                        digest.update(block)
+                if digest.hexdigest() != item["sha256"]:
+                    raise RuntimeError(f"Artifact checksum mismatch for {{fname}}")
 
         ctx_sz = "131072" if vram_mib >= 70000 else ("65536" if vram_mib >= 35000 else "32768")
         par_sz = "4" if vram_mib >= 70000 else "2"
@@ -259,6 +309,8 @@ try:
         worker_proc = subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
         print(f"WORKLOAD_KIND=llama_cpp ctx={{ctx_sz}} par={{par_sz}}", flush=True)
         wait_health(SPEC.get("health_url") or f"http://127.0.0.1:{{SPEC['local_port']}}/health", proc=worker_proc, timeout_sec=300)
+        if SPEC["llama_min_vram_mib"] and not serves_selected_model(API_KEY):
+            raise RuntimeError("The authenticated API does not list the selected Qwen4 model")
 
     else:
         raise ValueError(f"Unsupported workload.kind: {{kind}}")
@@ -266,12 +318,16 @@ try:
     if SPEC["tunnel_enabled"]:
         STAGE["name"] = "starting-tunnel"
         write_secret("/tmp/cgh_tun_key", base64.b64decode(SPEC["tunnel_key_b64"]))
+        host_options = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+        if SPEC["known_hosts_b64"]:
+            write_secret("/tmp/cgh_known_hosts", base64.b64decode(SPEC["known_hosts_b64"]))
+            host_options = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/cgh_known_hosts"
         fwd_flags = " ".join(f"-R 127.0.0.1:{{int(rp)}}:127.0.0.1:{{int(lp)}}" for rp, lp in SPEC["forwards"])
         ssh_target = shlex.quote(f"{{SPEC['vps_user']}}@{{SPEC['vps_host']}}")
         tun_script = (
             "#!/usr/bin/env bash\\n"
             "while true; do\\n"
-            "  ssh -N -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"  ssh -N -o BatchMode=yes {{host_options}} "
             "-o ServerAliveInterval=20 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes "
             f"-i /tmp/cgh_tun_key {{fwd_flags}} {{ssh_target}}\\n"
             "  sleep 3\\n"
@@ -283,9 +339,11 @@ try:
         time.sleep(4)
         print(f"TUNNEL_STARTED={{SPEC['forwards']}}", flush=True)
 
+    open("/tmp/cgh_bootstrap_ready", "w").close()
     print("BOOTSTRAP_OK", flush=True)
 finally:
     HB_STOP.set()
+    bootstrap_lock.close()
 """
 
 
@@ -296,6 +354,7 @@ def build_probe_script(cfg: HunterConfig) -> str:
     check_tun = cfg.tunnel.enabled
     return (
         "import subprocess, urllib.request\n"
+        "from pathlib import Path\n"
         f"kind = {kind!r}\n"
         f"hurl = {health_url!r}\n"
         f"need_tun = {check_tun!r}\n"
@@ -313,7 +372,23 @@ def build_probe_script(cfg: HunterConfig) -> str:
         "    reqs = sum(1 for ln in open('/tmp/cgh_worker.log') if 'POST /v1/' in ln or '/v1/chat/completions' in ln or 'req#' in ln)\n"
         "except Exception:\n"
         "    pass\n"
-        "print(f'PROBE alive={alive} tun={tun} ok={ok} reqs={reqs}')\n"
+        "inflight = 'unknown'\n"
+        "if kind == 'llama_cpp' and ok:\n"
+        "    try:\n"
+        "        key_file = Path('/tmp/cgh_api_key')\n"
+        "        key = key_file.read_text().strip() if key_file.is_file() else ''\n"
+        "        headers = {'Authorization': 'Bearer ' + key} if key else {}\n"
+        "        url = urllib.request.urljoin(hurl, '/metrics')\n"
+        "        request = urllib.request.Request(url, headers=headers)\n"
+        "        with urllib.request.urlopen(request, timeout=2) as r:\n"
+        "            wanted = {'llamacpp:requests_processing', 'llamacpp:requests_deferred'}\n"
+        "            metrics = {parts[0]: int(parts[1]) for line in r.read(524288).decode().splitlines()\n"
+        "                       if (parts := line.split()) and parts[0] in wanted}\n"
+        "        if wanted == metrics.keys() and min(metrics.values()) >= 0:\n"
+        "            inflight = sum(metrics.values())\n"
+        "    except (OSError, ValueError, IndexError):\n"
+        "        pass\n"
+        "print(f'PROBE alive={alive} tun={tun} ok={ok} reqs={reqs} inflight={inflight}')\n"
     )
 
 
@@ -340,7 +415,7 @@ def check_vps_port(tunnel: TunnelConfig) -> dict:
         return {"skipped": False, "open": False, "error": str(exc)}
 
 
-def verify_public_route(tunnel: TunnelConfig, api_key_path: Path | None = None) -> tuple[bool, str]:
+def verify_public_route(tunnel: TunnelConfig, api_key_path: Path | None = None, *, attempts: int = 4, timeout: int = 12) -> tuple[bool, str]:
     if not tunnel.enabled or not tunnel.public_probe_url:
         return True, "probe_disabled"
     headers = {}
@@ -349,16 +424,16 @@ def verify_public_route(tunnel: TunnelConfig, api_key_path: Path | None = None) 
     url = tunnel.public_probe_url
     probe_url = url + ("&" if "?" in url else "?") + "probe=1"
     last_err = ""
-    for attempt in range(4):
+    for attempt in range(attempts):
         req = urllib.request.Request(probe_url, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=12) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 hdr = r.headers.get(tunnel.public_probe_header) if tunnel.public_probe_header else "200"
                 if r.status == 200 and (not tunnel.public_probe_expect or hdr == tunnel.public_probe_expect):
                     return True, str(hdr)
                 last_err = f"status={r.status}, header={hdr}"
         except Exception as exc:
             last_err = str(exc)
-        if attempt < 3:
+        if attempt + 1 < attempts:
             time.sleep(2)
     return False, last_err

@@ -84,10 +84,15 @@ class ColabClient:
 
     def named_session(self, acct_name: str, session_name: str) -> tuple[str, str] | None:
         """Return the live endpoint and hardware for an exact local session name."""
+        row = self.listed_session(acct_name, session_name)
+        return row if row else None
+
+    def listed_session(self, acct_name: str, session_name: str, timeout: int = 35) -> tuple[str, str] | bool:
+        """Return False only for a confirmed listing with no matching named session."""
         if not session_name.strip() or session_name == "?":
             raise ValueError("A distinct Colab session name is required")
-        rc, out = self.run(acct_name, ["sessions"], timeout=35)
-        if rc:
+        rc, out = self.run(acct_name, ["sessions"], timeout=timeout, req_timeout=min(12, timeout))
+        if rc or "No valid default credentials" in out:
             raise RuntimeError(f"[{acct_name}] Could not verify current Colab assignments (rc={rc})")
         rows = re.findall(r"^\[([^\]\n]+)\] (\S+) \| Hardware: ([^|\s]+) \|", out, re.MULTILINE)
         for name, endpoint, gpu in rows:
@@ -95,7 +100,7 @@ class ColabClient:
                 return endpoint, gpu.upper()
         if not rows and "[colab] No active sessions found" not in out:
             raise RuntimeError(f"[{acct_name}] Unrecognized Colab session listing")
-        return None
+        return False
 
     def created_endpoint(self, acct_name: str, session_name: str) -> str:
         """The CLI writes this mapping before a successful new command returns."""
@@ -113,6 +118,8 @@ class ColabClient:
         raise RuntimeError(f"[{acct_name}] Cannot identify the endpoint of {session_name!r}; check colab sessions")
 
     def release_endpoint(self, acct_name: str, endpoint: str) -> bool:
+        if not endpoint:
+            return False
         rc, _ = self.run(acct_name, ["stop", "-s", endpoint], timeout=45)
         if rc:
             self.log(f"[{acct_name}] Release of {endpoint} was not confirmed (rc={rc}); check colab sessions")

@@ -37,8 +37,10 @@ class SessionLifecycleTests(unittest.TestCase):
         self.args = cli.build_parser().parse_args(["hunt", "--once", "--accounts", "acc1,acc2",
             "--order", "G4,A100", "--interval", "5", "--req-timeout", "90", "--max-wait", "0",
             "--max-hours", "2", "--idle-min", "3"])
+        cli._apply_defaults(self.cfg, self.args)
         self.clock = 1000
         self.resources.enter_context(patch.object(cli.time, "time", side_effect=lambda: self.clock))
+        self.resources.enter_context(patch.object(cli.time, "monotonic", side_effect=lambda: self.clock))
         self.resources.enter_context(patch.object(cli.time, "sleep", side_effect=self.advance))
 
     def advance(self, seconds):
@@ -104,7 +106,7 @@ class SessionLifecycleTests(unittest.TestCase):
             if args == ["sessions"]:
                 if acct == "acc1":
                     queried += 1
-                    if queried == 2:
+                    if queried >= 2:
                         return 0, self.named_row()
                 return 0, "[colab] No active sessions found on server."
             if args[0] == "new":
@@ -114,9 +116,13 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(args, ["stop", "-s", "owned"])
             return 0, ""
         self.run_cli.side_effect = run
-        with patch.object(cli, "build_remote_bootstrap_py", return_value="test"), self.assertRaisesRegex(RuntimeError, "Bootstrap failed"):
+        with patch.object(cli, "build_remote_bootstrap_py", return_value="test"), \
+             patch.object(cli, "verify_public_route", return_value=(False, "unavailable")), \
+             self.assertRaisesRegex(RuntimeError, "Bootstrap failed"):
             self.hunt()
-        self.assertEqual(queried, 2)
+        self.assertGreaterEqual(queried, 3)
+        self.assertEqual(self.clock, 3700)
+        self.assertEqual(sum(c.args[1][0] == "exec" for c in self.run_cli.call_args_list), 2)
         self.assertEqual(sum(c.args[1][0] == "new" for c in self.run_cli.call_args_list), 1)
         self.assertEqual(self.run_cli.call_args_list[-1].args, ("acc1", ["stop", "-s", "owned"]))
 
@@ -146,16 +152,50 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(self.cfg.pid_path.read_text(), "4242")
             client_factory.assert_not_called()
 
-    def test_liveness_requires_three_consecutive_confirmed_failures(self):
+    def test_bad_probes_do_not_release_before_confirmed_idle_window(self):
         self.run_cli.side_effect = lambda _, args, **kw: (0, self.named_row()) if args == ["sessions"] else (0, "")
         healthy = dict(sampled=True, ok=True, alive=True, tun=True, reqs=0)
         dead = {**healthy, "alive": False}
         unknown = {**dead, "sampled": False}
-        self.args.idle_min = 0
-        with patch.object(cli, "probe_remote", side_effect=[healthy, dead, dead, unknown, dead, dead, dead]), \
+        self.args.idle_min = 45
+
+        def probe(*_):
+            if self.clock == 1000:
+                return healthy
+            if self.clock == 1120:
+                return unknown
+            self.assertFalse(any(c.args[1][0] == "stop" for c in self.run_cli.call_args_list))
+            return dead
+
+        with patch.object(cli, "probe_remote", side_effect=probe), \
              patch.object(cli, "verify_public_route", return_value=(True, "ok")):
-            self.assertEqual(self.hunt(), 0)
+            self.assertEqual(self.hunt(), 10)
+        self.assertEqual(self.clock, 3820)
+        self.assertEqual(self.run_cli.call_args_list[-1].args, ("acc1", ["stop", "-s", "owned"]))
+
+    def test_unexpected_probe_exception_leaves_owned_worker_in_place(self):
+        self.run_cli.side_effect = lambda _, args, **kw: (0, self.named_row()) if args == ["sessions"] else (0, "")
+        healthy = dict(sampled=True, ok=True, alive=True, tun=True, reqs=0)
+        with patch.object(cli, "probe_remote", side_effect=[healthy, RuntimeError("probe interrupted")]), \
+             patch.object(cli, "verify_public_route", return_value=(True, "ok")), \
+             self.assertRaisesRegex(RuntimeError, "probe interrupted"):
+            self.hunt()
+        self.assertFalse(any(c.args[1][0] == "stop" for c in self.run_cli.call_args_list))
+
+    def test_llama_idle_clock_starts_after_active_and_waiting_requests_drain(self):
+        self.cfg.workload.kind = "llama_cpp"
+        self.run_cli.side_effect = lambda _, args, **kw: (0, self.named_row()) if args == ["sessions"] else (0, "")
+        samples = []
+
+        def probe(*_):
+            samples.append(self.clock)
+            return dict(sampled=True, ok=True, alive=True, tun=True, reqs=8, inflight=int(self.clock < 1180))
+
+        with patch.object(cli, "probe_remote", side_effect=probe), \
+             patch.object(cli, "verify_public_route", return_value=(True, "colab")):
+            self.assertEqual(self.hunt(), 10)
         self.assertEqual(self.clock, 1360)
+        self.assertEqual(samples[-2:], [1360, 1360])
         self.assertEqual(self.run_cli.call_args_list[-1].args, ("acc1", ["stop", "-s", "owned"]))
 
     def test_route_recovers_without_rebootstrap_and_counter_rotation_preserves_active_work(self):

@@ -15,6 +15,20 @@ MODEL_FILE="${MODEL_FILE:-model.gguf}"
 MODEL_PATH="${MODEL_DIR}/${MODEL_FILE}"
 mkdir -p "$MODEL_DIR"
 
+if [[ -n "${MODEL_FILES:-}" ]]; then
+  if [[ "${REQUIRE_IAM:-0}" != "1" && -z "${API_KEY:-}" ]]; then
+    echo "Error: a Qwen4 deployment requires IAM or a Secret Manager API key." >&2
+    exit 1
+  fi
+  IFS=: read -ra shards <<< "$MODEL_FILES"
+  for artifact in "${shards[@]}"; do
+    if [[ "$artifact" == */* || ! -s "$MODEL_DIR/$artifact" ]]; then
+      echo "Error: a required model artifact is missing from the mounted directory." >&2
+      exit 1
+    fi
+  done
+fi
+
 # Download model on cold start if not already mounted from GCS FUSE volume
 if [[ ! -s "$MODEL_PATH" ]]; then
   if [[ -z "${MODEL_URL:-}" ]]; then

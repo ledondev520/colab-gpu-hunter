@@ -67,6 +67,7 @@ class TunnelConfig:
     vps_ssh_alias: str = ""
     vps_user: str = ""
     tunnel_key_path: Path | None = None
+    known_hosts_path: Path | None = None
     remote_port: int = 18942
     local_port: int = 18080
     extra_forwards: list[dict[str, int]] = field(default_factory=list)
@@ -122,6 +123,7 @@ class WorkloadConfig:
     llama_gguf_files: list[dict[str, str]] = field(default_factory=list)
     llama_gguf_entry: str = ""
     llama_mmproj: str = ""
+    llama_min_vram_mib: int = 0
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -145,6 +147,7 @@ class HunterConfig:
     notify: NotifyConfig
     workload: WorkloadConfig
     gcp: GcpConfig = field(default_factory=GcpConfig)
+    jitter_ratio: float = 0.15
 
     def ready_accounts(self, names: list[str] | None = None) -> list[str]:
         pool = names if names is not None else self.default_accounts
@@ -219,6 +222,7 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         vps_ssh_alias=str(t_raw.get("vps_ssh_alias") or "").strip(),
         vps_user=str(t_raw.get("vps_user") or "").strip(),
         tunnel_key_path=expand_path(t_raw.get("tunnel_key_path")),
+        known_hosts_path=expand_path(t_raw.get("known_hosts_path")),
         remote_port=int(t_raw.get("remote_port", 18942)),
         local_port=int(t_raw.get("local_port", 18080)),
         extra_forwards=list(t_raw.get("extra_forwards") or []),
@@ -261,6 +265,7 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         llama_gguf_files=list(w_raw.get("llama_gguf_files") or []),
         llama_gguf_entry=str(w_raw.get("llama_gguf_entry") or "").strip(),
         llama_mmproj=str(w_raw.get("llama_mmproj") or "").strip(),
+        llama_min_vram_mib=int(w_raw.get("llama_min_vram_mib") or 0),
         extra_env={str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()},
     )
 
@@ -289,6 +294,7 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         default_accounts=default_accounts,
         default_gpu_order=default_gpu_order,
         interval_sec=int(defaults.get("interval_sec", 180)),
+        jitter_ratio=float(defaults.get("jitter_ratio", 0.15)),
         req_timeout_sec=int(defaults.get("req_timeout_sec", 150)),
         max_wait_sec=int(defaults.get("max_wait_sec", 0)),
         max_hours=float(defaults.get("max_hours", 8.0)),

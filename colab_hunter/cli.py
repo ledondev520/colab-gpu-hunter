@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from dataclasses import replace
 from pathlib import Path
 
 from .colab_client import ColabClient, allocation_backoff
@@ -25,6 +27,7 @@ from .demand import (
     wait_for_demand,
 )
 from .gcp import evaluate_credit_guard, run_credit_reminder, run_gcp_check
+from . import qwen4
 from .workloads import (
     build_probe_script,
     build_remote_bootstrap_py,
@@ -57,7 +60,7 @@ def read_running_pid(pid_path: Path) -> int | None:
 
 def probe_remote(client: ColabClient, cfg: HunterConfig, acct: str, sess: str) -> dict:
     rc, out = client.run(acct, ["exec", "-s", sess, "--timeout", "25"], stdin_text=build_probe_script(cfg), timeout=35)
-    m = re.search(r"^PROBE alive=(True|False) tun=(True|False) ok=(True|False) reqs=(\d+)$", out, re.MULTILINE)
+    m = re.search(r"^PROBE alive=(True|False) tun=(True|False) ok=(True|False) reqs=(\d+)(?: inflight=(\d+|unknown))?$", out, re.MULTILINE)
     if rc != 0 or not m:
         return {"sampled": False, "ok": False, "alive": False, "tun": False, "reqs": 0}
     return {
@@ -66,7 +69,18 @@ def probe_remote(client: ColabClient, cfg: HunterConfig, acct: str, sess: str) -
         "tun": m.group(2) == "True",
         "ok": m.group(3) == "True",
         "reqs": int(m.group(4)),
+        "inflight": int(m.group(5)) if m.group(5) and m.group(5) != "unknown" else None,
     }
+
+
+def jittered_interval(seconds, ratio, minimum=0):
+    return max(minimum, 1, round(seconds * random.uniform(1 - ratio, 1 + ratio)))
+
+
+def idle_sample(st, require_metrics):
+    if not require_metrics:
+        return st["sampled"]
+    return st["sampled"] and st["ok"] and st["alive"] and st["tun"] and st.get("inflight") == 0
 
 
 def cmd_doctor(cfg: HunterConfig) -> int:
@@ -90,6 +104,12 @@ def cmd_doctor(cfg: HunterConfig) -> int:
         print("  SSH tunnel  : disabled (local/standalone mode)")
     print(f"  Demand gate : {'enabled (' + (cfg.demand.status_url or cfg.demand.vps_ssh_alias) + ')' if cfg.demand.enabled else 'disabled'}")
     print(f"  Workload    : {cfg.workload.kind} (session={cfg.workload.session_name})")
+    if cfg.workload.llama_min_vram_mib:
+        try:
+            build_remote_bootstrap_py(cfg)
+        except (OSError, ValueError) as exc:
+            print(f"  Qwen4 setup : {exc}")
+            return 1
     if not colab_bin or ready == 0:
         print("\nNext steps:")
         if not colab_bin:
@@ -142,6 +162,12 @@ def cmd_start(cfg: HunterConfig, args: argparse.Namespace) -> int:
     if existing:
         print(f"Daemon already running (PID {existing}). Use `status` or `stop`.")
         return 0
+    if cfg.workload.llama_min_vram_mib:
+        try:
+            build_remote_bootstrap_py(cfg)
+        except (OSError, ValueError) as exc:
+            log(f"Qwen4 setup failed: {exc}")
+            return 1
     cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.pid_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -149,6 +175,7 @@ def cmd_start(cfg: HunterConfig, args: argparse.Namespace) -> int:
         "--accounts", args.accounts,
         "--order", args.order,
         "--interval", str(args.interval),
+        "--jitter", str(args.jitter),
         "--req-timeout", str(args.req_timeout),
         "--max-wait", str(args.max_wait),
         "--max-hours", str(args.max_hours),
@@ -183,25 +210,87 @@ def cmd_stop(cfg: HunterConfig) -> int:
         except ProcessLookupError:
             pass
         else:
-            log(f"Sent SIGTERM to daemon PID {pid}; it will release its endpoint")
+            log(f"Sent SIGTERM to daemon PID {pid}; the stop command will verify and release its named endpoint")
             for _ in range(15):
-                if read_running_pid(cfg.pid_path) != pid:
-                    return 0
+                current = read_running_pid(cfg.pid_path)
+                if not current:
+                    break
+                if current != pid:
+                    log("A new daemon has taken over. Stop it before releasing its session.")
+                    return 1
                 time.sleep(0.5)
-            log("Shutdown still in progress; check status before starting another daemon")
-            return 1
+            else:
+                log("Shutdown still in progress; check status before starting another daemon")
+                return 1
 
     client = ColabClient(cfg, log_fn=log)
-    failed = False
+    owned = []
     for key in cfg.ready_accounts(list(cfg.accounts.keys())):
         try:
             session = client.named_session(key, cfg.workload.session_name)
-            if session and not client.release_endpoint(key, session[0]):
-                failed = True
+            if session:
+                owned.append((key, session[0]))
         except RuntimeError as exc:
             log(str(exc))
-            failed = True
-    return int(failed)
+            return 1
+    if len(owned) > 1:
+        log("Multiple accounts have this session name. Verify the intended endpoint before stopping it.")
+        return 1
+    return int(bool(owned) and not client.release_endpoint(*owned[0]))
+
+
+STARTUP_BUDGET_SECONDS = 45 * 60
+
+
+def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, stopped):
+    def left():
+        return int(deadline - time.monotonic())
+
+    def boot(timeout):
+        idle = min(900, max(1, timeout - 15))
+        result = client.run(account, ["exec", "-s", session, "--timeout", str(idle)],
+                            stdin_text=cell, timeout=timeout, req_timeout=idle)
+        log(f"Remote bootstrap output:\n{result[1][-3000:]}")
+        return result
+
+    if stopped() or left() < 1:
+        return None
+    rc, output = boot(min(960, left()))
+    if rc == 0 and "BOOTSTRAP_OK" in output.splitlines():
+        return output
+
+    log("Bootstrap failed; retaining the original assignment for up to 45 minutes from acquisition.")
+    send_notify(
+        "Colab bootstrap pending",
+        f"Account: {cfg.accounts[account].label}\nSession: {session}\n"
+        "Startup has not passed yet. Hunter is checking the same assignment and can retry once.",
+        cfg.notify,
+        log_fn=log,
+    )
+    retried = False
+    while left() > 0 and not stopped():
+        try:
+            assigned = client.listed_session(account, session, timeout=min(12, left()))
+        except RuntimeError:
+            assigned = None
+        if assigned is False:
+            break
+        if assigned and endpoint and assigned[0] == endpoint and left() > 0 and not stopped():
+            healthy, detail = verify_public_route(
+                cfg.tunnel, cfg.workload.api_key_path, attempts=1, timeout=min(8, left()),
+            )
+            if healthy and detail != "probe_disabled":
+                return output
+            if not retried and left() > 20 and not stopped():
+                retried = True
+                log("Retrying bootstrap once on the original assignment.")
+                rc, output = boot(left() - 12)
+                if rc == 0 and "BOOTSTRAP_OK" in output.splitlines():
+                    return output
+                continue
+        if left() > 0:
+            time.sleep(min(8, left()))
+    return None
 
 
 def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace, stop_flag: dict, demand_state: dict) -> int:
@@ -210,6 +299,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
         raise ValueError(f"No valid account names in --accounts={args.accounts!r}")
     if not cfg.ready_accounts(req_accounts):
         raise FileNotFoundError("No authorized ADC credentials found. Run ./scripts/auth_account.sh <account> first.")
+    boot_code = build_remote_bootstrap_py(cfg) if cfg.workload.llama_min_vram_mib else None
 
     sess = cfg.workload.session_name
     gpu_order = [g.strip().upper() for g in args.order.split(",") if g.strip()]
@@ -218,7 +308,8 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
     idle_lbl = f"{args.idle_min}m(demand-gated)" if demand_gate else (f"{args.idle_min}m" if args.idle_min > 0 else "off(full-hold)")
     log(
         f"Starting hunt cycle | accounts={','.join(req_accounts)} (ready={','.join(sorted(known_ready))}) "
-        f"| order={'->'.join(gpu_order)} | interval={args.interval}s | max_hours={args.max_hours}h | idle={idle_lbl}"
+        f"| order={'->'.join(gpu_order)} | interval={args.interval}s +/- {args.jitter:.0%} "
+        f"| max_hours={args.max_hours}h | idle={idle_lbl}"
     )
 
     hunt_t0 = time.time()
@@ -226,12 +317,13 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
     reuse_worker = False
     endpoint = ""
     bootstrap_failed = False
+    release_reason = None
+    acquired_at = None
     idle_stopped = False
     acquired_gpu = ""
     acquired_acct = ""
     start_usage: dict = {"balance_cu": None}
     mount_t0 = time.time()
-    offline_reason = "bootstrap failed"
     round_num = 0
 
     try:
@@ -250,6 +342,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     endpoint, acquired_gpu = session
                     acquired_acct = acct
                     acquired = reuse_worker = True
+                    acquired_at = time.monotonic()
                     log(f"[{acct}] Found named {acquired_gpu} session {sess} ({endpoint})")
                     break
                 else:
@@ -297,12 +390,14 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     if rc == 0:
                         endpoint = client.created_endpoint(acct, sess)
                         acquired, acquired_gpu, acquired_acct = True, gpu_try, acct
+                        acquired_at = time.monotonic()
                         break
                     out_lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                     reason = " | ".join(out_lines[-3:]) if out_lines else f"exit={rc}"
                     log(f"[{acct}] {gpu_try} unavailable ({dt_s:.1f}s, rc={rc}): {reason[:220]}")
                     pause_seconds = allocation_backoff(out, args.interval)
                     if pause_seconds is not None:
+                        pause_seconds = jittered_interval(args.interval, args.jitter, minimum=pause_seconds)
                         log(f"Colab requested backoff; pausing all allocation attempts for {pause_seconds}s")
                         break
                     if rc == 124 or re.search(r"\b(?:readtimeout(?:error)?|timeout(?:error)?|timed out)\b", out, re.I):
@@ -310,6 +405,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                         if session and session[1] in gpu_order:
                             endpoint, acquired_gpu = session
                             acquired, acquired_acct = True, acct
+                            acquired_at = time.monotonic()
                             log(f"[{acct}] Confirmed named {acquired_gpu} session after timeout ({endpoint})")
                         # The server may still be finishing this allocation.
                         break
@@ -324,7 +420,8 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 act = fetch_activity(cfg.demand)
                 if is_demand_active(act, args.idle_min, min_ts=demand_state["min_ts"]) is False:
                     continue
-            for _ in range(pause_seconds if pause_seconds is not None else args.interval):
+            wait = pause_seconds if pause_seconds is not None else jittered_interval(args.interval, args.jitter)
+            for _ in range(wait):
                 if stop_flag["stop"]:
                     return 0
                 if args.max_wait > 0 and time.time() - hunt_t0 >= args.max_wait:
@@ -365,23 +462,15 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log_fn=log,
             )
             bootstrap_failed = True
-            boot_code = build_remote_bootstrap_py(cfg)
-            rc_b, out_b = client.run(
-                acquired_acct, ["exec", "-s", sess, "--timeout", "900"],
-                stdin_text=boot_code, timeout=960, req_timeout=900,
+            out_b = recover_bootstrap(
+                client, cfg, acquired_acct, sess, endpoint, boot_code or build_remote_bootstrap_py(cfg),
+                acquired_at + STARTUP_BUDGET_SECONDS, lambda: stop_flag["stop"],
             )
-            log(f"Remote bootstrap output:\n{out_b[-3000:]}")
-            if rc_b != 0 or "BOOTSTRAP_OK" not in out_b:
-                clean_out = re.sub(r"\x1b\[[0-9;]*m", "", out_b)
-                err_lines = [ln.strip() for ln in clean_out.splitlines() if ln.strip()]
-                err_hint = err_lines[-1][:180] if err_lines else f"rc={rc_b}"
-                send_notify(
-                    f"Colab {acquired_gpu} Bootstrap Failed",
-                    f"Account {acct_label} failed (rc={rc_b}); releasing GPU to prevent CU waste.\nReason: {err_hint}",
-                    cfg.notify,
-                    log_fn=log,
-                )
-                raise RuntimeError(f"Bootstrap failed (rc={rc_b}): {err_hint}")
+            if stop_flag["stop"]:
+                return 0
+            if out_b is None:
+                release_reason = "bootstrap failed after recovery window or assignment ended"
+                raise RuntimeError("Bootstrap failed after recovery window or assignment ended")
 
             hw_m = re.search(r"HW_GPU=(.+)", out_b)
             hw_desc = hw_m.group(1).strip() if hw_m else acquired_gpu
@@ -407,12 +496,12 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 )
 
         mount_t0 = time.time() - (max(0.0, args.elapsed_min) * 60.0 if reattached or awaiting_probe else 0.0)
-        last_req_t = time.time()
+        last_req_t = time.monotonic()
+        require_metrics = cfg.workload.kind == "llama_cpp"
+        previously_idle = not require_metrics
         last_vps_ts = 0
         max_sec = args.max_hours * 3600.0
         idle_sec = args.idle_min * 60.0
-        dead_strikes = 0
-        offline_reason = "manual stop signal"
 
         while not stop_flag["stop"]:
             for _ in range(60):
@@ -425,10 +514,10 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
             elapsed = time.time() - mount_t0
             st = probe_remote(client, cfg, acquired_acct, sess)
             u_now = client.parse_usage(acquired_acct)
-            if st["ok"] and st["alive"]:
-                if st["reqs"] > last_reqs:
-                    last_req_t = time.time()
+            if st["sampled"] and st["reqs"] != last_reqs:
+                last_req_t = time.monotonic()
                 last_reqs = st["reqs"]
+            if st["ok"] and st["alive"]:
                 if st["tun"] and not route_ok:
                     route_ok, detail = verify_public_route(cfg.tunnel, cfg.workload.api_key_path)
                     if route_ok:
@@ -439,41 +528,43 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                             cfg.notify,
                             log_fn=log,
                         )
+            vps_act = fetch_activity(cfg.demand) if cfg.demand.enabled else {}
             if cfg.demand.enabled:
-                vps_act = fetch_activity(cfg.demand)
                 if vps_act.get("ok"):
                     if vps_act.get("last_ts"):
                         last_vps_ts = int(vps_act["last_ts"])
                     if vps_act.get("idle_sec") is not None:
-                        vps_req_t = time.time() - float(vps_act["idle_sec"])
+                        vps_req_t = time.monotonic() - max(0.0, float(vps_act["idle_sec"]))
                         if vps_req_t > last_req_t:
                             last_req_t = vps_req_t
-            idle_now = time.time() - last_req_t
+            confirmed_idle = idle_sample(st, require_metrics)
+            if not confirmed_idle or not previously_idle or (cfg.demand.enabled and (not vps_act.get("ok") or vps_act.get("idle_sec") is None)):
+                last_req_t = time.monotonic()
+            previously_idle = confirmed_idle if require_metrics else True
+            idle_now = time.monotonic() - last_req_t
             max_lbl = f"{args.max_hours * 60:.0f}m" if max_sec > 0 else "inf"
             log(
                 f"[{acquired_acct}] running {elapsed/60:.1f}m/{max_lbl} | idle {idle_now/60:.1f}m/{args.idle_min}m "
-                f"| reqs={last_reqs} | ok={st['ok']} tun={st['tun']} | balance={u_now['balance_cu']} CU ({u_now['rate_per_hr']} CU/h)"
+                f"| reqs={last_reqs} inflight={st.get('inflight')} | ok={st['ok']} tun={st['tun']} "
+                f"| balance={u_now['balance_cu']} CU ({u_now['rate_per_hr']} CU/h)"
             )
 
-            if not st["sampled"]:
-                dead_strikes = 0
-                log("Worker probe unavailable; waiting for a confirmed health result.")
-            elif st["ok"] and st["alive"] and st["tun"]:
-                dead_strikes = 0
-            else:
-                dead_strikes += 1
-                log(f"Worker health check failed ({dead_strikes}/3)...")
-                if dead_strikes >= 3:
-                    offline_reason = "3 consecutive confirmed worker health failures"
-                    break
+            if not (st["ok"] and st["alive"] and st["tun"]):
+                log("Worker probe unhealthy or unavailable; retaining the original assignment.")
 
             if max_sec > 0 and elapsed >= max_sec:
-                offline_reason = f"max hold duration reached ({args.max_hours:g}h)"
+                release_reason = f"max hold duration reached ({args.max_hours:g}h)"
                 log(f"Reached max_hours={args.max_hours:g}h; rotating GPU.")
                 break
 
             if idle_sec > 0 and elapsed >= min(600.0, idle_sec) and idle_now >= idle_sec:
-                offline_reason = f"idle cutoff ({args.idle_min}m without traffic)"
+                if require_metrics:
+                    final = probe_remote(client, cfg, acquired_acct, sess)
+                    if not idle_sample(final, True) or final["reqs"] != last_reqs:
+                        last_req_t = time.monotonic()
+                        previously_idle = False
+                        continue
+                release_reason = f"idle cutoff ({args.idle_min}m without traffic)"
                 idle_stopped = True
                 demand_state["min_ts"] = last_vps_ts or int(time.time())
                 log(f"Idle for {args.idle_min}m; releasing GPU and entering 0-CU standby.")
@@ -482,8 +573,8 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
         return 10 if idle_stopped else 0
     finally:
         if acquired and acquired_acct:
-            if args.keep_on_fail and bootstrap_failed and not stop_flag["stop"]:
-                log(f"[{acquired_acct}] Keeping {acquired_gpu} session {sess} alive per --keep-on-fail.")
+            if release_reason is None or stop_flag["stop"] or (args.keep_on_fail and bootstrap_failed):
+                log(f"[{acquired_acct}] Retaining {acquired_gpu} session {sess} for takeover or explicit release.")
             else:
                 log(f"Releasing [{acquired_acct}] Colab session {sess}...")
                 if not client.release_endpoint(acquired_acct, endpoint):
@@ -496,12 +587,12 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 )
                 run_min = max(0.0, (time.time() - mount_t0) / 60.0)
                 log(
-                    f"[{acquired_acct}] Released {sess} | reason={offline_reason} | uptime={run_min:.0f}m "
+                    f"[{acquired_acct}] Released {sess} | reason={release_reason} | uptime={run_min:.0f}m "
                     f"| spent={spent} CU | remaining={end_u['balance_cu']} CU | active={end_u['active_count']}"
                 )
                 send_notify(
                     f"Colab {acquired_gpu} Offline",
-                    f"Account: {cfg.accounts[acquired_acct].label}\nReason: {offline_reason} ({run_min:.0f}m)\nSpent: {spent} CU | Remaining: {end_u['balance_cu']} CU",
+                    f"Account: {cfg.accounts[acquired_acct].label}\nReason: {release_reason} ({run_min:.0f}m)\nSpent: {spent} CU | Remaining: {end_u['balance_cu']} CU",
                     cfg.notify,
                     log_fn=log,
                 )
@@ -512,7 +603,7 @@ def cmd_hunt(cfg: HunterConfig, args: argparse.Namespace) -> int:
 
     def on_sig(_sig, _frame):
         stop_flag["stop"] = True
-        log("Received stop signal; releasing active Colab GPU and exiting cleanly...")
+        log("Received stop signal; retaining the named assignment for takeover or explicit stop.")
 
     signal.signal(signal.SIGINT, on_sig)
     signal.signal(signal.SIGTERM, on_sig)
@@ -558,6 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--config", "-c", default=None, help="Path to config.json (default: ./config.json or ~/.config/colab-gpu-hunter/config.json)")
     sub = ap.add_subparsers(dest="cmd")
+    qwen4.add_commands(sub.add_parser("qwen4", help="Set up Qwen4 on Colab and Cloud Run"))
 
     for name, help_txt in [
         ("hunt", "Run foreground multi-account GPU hunting & lifecycle loop"),
@@ -567,6 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--accounts", default=None, help="Comma-separated account keys from config.json")
         p.add_argument("--order", "--gpu", dest="order", default=None, help="GPU priority list, e.g. G4,A100,L4")
         p.add_argument("--interval", type=int, default=None, help="Seconds between hunt rounds")
+        p.add_argument("--jitter", type=float, default=None, help="Relative round interval jitter (default 0.15, 0 disables)")
         p.add_argument("--req-timeout", type=int, default=None, help="Per-request Colab assign timeout seconds")
         p.add_argument("--max-wait", type=int, default=None, help="Max total hunt seconds (0 = unlimited)")
         p.add_argument("--max-hours", type=float, default=None, help="Max hold hours before rotating (0 = unlimited)")
@@ -606,6 +699,10 @@ def _apply_defaults(cfg: HunterConfig, args: argparse.Namespace) -> None:
         args.order = ",".join(cfg.default_gpu_order)
     if getattr(args, "interval", None) is None:
         args.interval = cfg.interval_sec
+    if getattr(args, "jitter", None) is None:
+        args.jitter = cfg.jitter_ratio
+    if not 0 <= args.jitter <= 0.5:
+        raise ValueError("--jitter must be between 0 and 0.5.")
     if getattr(args, "req_timeout", None) is None:
         args.req_timeout = cfg.req_timeout_sec
     if getattr(args, "max_wait", None) is None:
@@ -624,6 +721,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.cmd:
         ap.print_help()
         return 0
+    if args.cmd == "qwen4":
+        try:
+            return qwen4.run(args)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Qwen4 setup failed: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     cfg = load_config(args.config)
     if args.cmd == "doctor":
         return cmd_doctor(cfg)
@@ -632,7 +737,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "stop":
         return cmd_stop(cfg)
     if args.cmd == "test-notify":
-        send_notify("colab-gpu-hunter test", "Notification channel check succeeded.", cfg.notify, log_fn=log)
+        send_notify("colab-gpu-hunter test", "Notification channel check succeeded.",
+                    replace(cfg.notify, telegram_enabled=False), log_fn=log)
         if cfg.notify.telegram_enabled:
             ok = send_telegram_alert("[colab-gpu-hunter] Telegram alert channel check succeeded.", cfg.notify, log_fn=log)
             return 0 if ok else 1
@@ -650,7 +756,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
-    _apply_defaults(cfg, args)
+    try:
+        _apply_defaults(cfg, args)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.cmd == "start":
         return cmd_start(cfg, args)
     if args.cmd == "hunt":
