@@ -20,13 +20,20 @@
   },
   "defaults": {
     "accounts": ["acc1", "acc2", "acc3"],
-    "gpu_order": ["G4", "A100", "L4"],
+    "gpu_order": ["G4"],
+    "allowed_gpus": ["G4"],
+    "min_cu": 0,
     "interval_sec": 180,
     "jitter_ratio": 0.15,
     "req_timeout_sec": 150,
     "max_wait_sec": 0,
     "max_hours": 8.0,
     "idle_min": 0
+  },
+  "media": {
+    "accounts": ["acc1", "acc2"],
+    "session_prefix": "hunter-media",
+    "idle_min": 10
   },
   "workload": {
     "kind": "noop",

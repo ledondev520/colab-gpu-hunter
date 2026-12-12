@@ -61,11 +61,13 @@ def profile_path(variant, explicit=None):
     return Path.home() / ".config" / "colab-gpu-hunter" / f"qwen4-{variant}" / "config.json"
 
 
-def init_profile(variant, path, accounts, telegram_env=None):
+def init_profile(variant, path, accounts, telegram_env=None, media_accounts=()):
     if path.exists():
         raise ValueError(f"Profile already exists: {path}")
     if not accounts or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) for name in accounts):
         raise ValueError("Use account slot names such as acc1.")
+    if not set(media_accounts).issubset(accounts) or len(set(media_accounts)) != len(media_accounts):
+        raise ValueError("Media slots must be a distinct subset of --accounts.")
     state_dir = path.parent / f"{path.stem}-state"
     state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     key = state_dir / "openai.key"
@@ -76,7 +78,7 @@ def init_profile(variant, path, accounts, telegram_env=None):
     data = {
         "state_dir": str(state_dir),
         "accounts": {name: {"label": name} for name in accounts},
-        "defaults": {"accounts": accounts, "gpu_order": ["G4"], "idle_min": 45, "max_hours": 8},
+        "defaults": {"accounts": accounts, "gpu_order": ["G4"], "allowed_gpus": ["G4"], "idle_min": 45, "max_hours": 8},
         "workload": {
             "kind": "llama_cpp", "session_name": model_id, "api_key_path": str(key),
             "llama_model_id": model_id, "llama_gguf_files": files,
@@ -85,6 +87,8 @@ def init_profile(variant, path, accounts, telegram_env=None):
         },
         "gcp": {"cloudrun_service": model_id, "cloudrun_gpu_type": "nvidia-rtx-pro-6000"},
     }
+    if media_accounts:
+        data["media"] = {"accounts": list(media_accounts), "idle_min": 10}
     if telegram_env:
         data["notify"] = {
             "telegram_enabled": True,
@@ -110,6 +114,8 @@ def connect(cfg, port, account):
     for slot in accounts:
         row = client.named_session(slot, cfg.workload.session_name)
         if row:
+            if row[1] != "G4":
+                raise ValueError("Qwen4 requires a verified G4 session.")
             matches.append((slot, row[0]))
     if len(matches) != 1:
         raise ValueError("Expected one live named session. Start the profile or select its account with --account.")
@@ -239,6 +245,7 @@ def add_commands(parser):
     init = sub.add_parser("init", help="Create a private Colab profile and API key")
     init.add_argument("variant", choices=PRESETS)
     init.add_argument("--accounts", default="acc1", help="Comma-separated ADC slot names")
+    init.add_argument("--media-accounts", help="Optional subset of --accounts eligible for shared T4/L4 jobs")
     init.add_argument("--telegram-env", help="Optional local env file for Telegram alerts")
     tunnel = sub.add_parser("connect", help="Forward the named Colab API to this computer")
     tunnel.add_argument("variant", choices=PRESETS)
@@ -264,6 +271,7 @@ def run(args):
     path = profile_path(args.variant, args.config)
     if args.qwen4_cmd == "init":
         accounts = list(dict.fromkeys(name.strip() for name in args.accounts.split(",")))
-        init_profile(args.variant, path, accounts, args.telegram_env)
+        media_accounts = [key.strip() for key in args.media_accounts.split(",")] if args.media_accounts else []
+        init_profile(args.variant, path, accounts, args.telegram_env, media_accounts)
         return 0
     return connect(load_config(str(path)), args.port, args.account)

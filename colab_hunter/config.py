@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import os
 import shutil
 from dataclasses import dataclass, field
@@ -128,6 +130,25 @@ class WorkloadConfig:
 
 
 @dataclass
+class MediaConfig:
+    accounts: list[str] = field(default_factory=list)
+    idle_min: int = 10
+    session_prefix: str = "hunter-media"
+
+    def sessions(self) -> dict[str, str]:
+        return {gpu: f"{self.session_prefix}-{gpu.lower()}" for gpu in ("T4", "L4")}
+
+
+def _slots(items, allowed, field_name):
+    if isinstance(items, str):
+        items = [slot.strip() for slot in items.split(",")]
+    if (not isinstance(items, list) or any(not isinstance(key, str) or key not in allowed for key in items)
+            or len(items) != len(set(items))):
+        raise ValueError(f"Invalid or duplicate slot in {field_name}")
+    return items
+
+
+@dataclass
 class HunterConfig:
     config_path: Path
     state_dir: Path
@@ -148,6 +169,9 @@ class HunterConfig:
     workload: WorkloadConfig
     gcp: GcpConfig = field(default_factory=GcpConfig)
     jitter_ratio: float = 0.15
+    min_cu: float = 0
+    allowed_gpus: list[str] = field(default_factory=lambda: ["G4", "T4", "L4"])
+    media: MediaConfig = field(default_factory=MediaConfig)
 
     def ready_accounts(self, names: list[str] | None = None) -> list[str]:
         pool = names if names is not None else self.default_accounts
@@ -203,17 +227,40 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         )
 
     defaults = data.get("defaults") or {}
-    raw_def_accts = defaults.get("accounts") or list(accounts.keys())
-    if isinstance(raw_def_accts, str):
-        default_accounts = [x.strip() for x in raw_def_accts.split(",") if x.strip()]
-    else:
-        default_accounts = [str(x).strip() for x in raw_def_accts if str(x).strip()]
-
-    raw_order = defaults.get("gpu_order") or ["G4", "A100", "L4"]
+    default_accounts = _slots(defaults.get("accounts", list(accounts)), accounts, "defaults.accounts")
+    if not default_accounts:
+        raise ValueError("defaults.accounts must include a configured slot")
+    raw_order = defaults.get("gpu_order", ["G4"])
     if isinstance(raw_order, str):
-        default_gpu_order = [x.strip().upper() for x in raw_order.split(",") if x.strip()]
-    else:
-        default_gpu_order = [str(x).strip().upper() for x in raw_order if str(x).strip()]
+        raw_order = raw_order.split(",")
+    if not isinstance(raw_order, list) or not raw_order:
+        raise ValueError("defaults.gpu_order must list at least one GPU")
+    default_gpu_order = [str(x).strip().upper() for x in raw_order]
+    allowed_gpus = defaults.get("allowed_gpus", ["G4"] if data.get("media") else ["G4", "T4", "L4"])
+    if (not isinstance(allowed_gpus, list) or not allowed_gpus
+            or any(not isinstance(g, str) or not re.fullmatch(r"[A-Z0-9_-]+", g) for g in allowed_gpus)):
+        raise ValueError("defaults.allowed_gpus must contain uppercase GPU names")
+    min_cu = defaults.get("min_cu", 0)
+    if type(min_cu) not in (int, float) or not math.isfinite(min_cu) or min_cu < 0:
+        raise ValueError("defaults.min_cu must be a finite non-negative number")
+
+    m_raw = data.get("media", {})
+    if not isinstance(m_raw, dict):
+        raise ValueError("media must be an object")
+    media = MediaConfig(
+        accounts=_slots(m_raw.get("accounts", []), accounts, "media.accounts"),
+        idle_min=m_raw.get("idle_min", 10),
+        session_prefix=m_raw.get("session_prefix", "hunter-media"),
+    )
+    if type(media.idle_min) is not int or media.idle_min < 0:
+        raise ValueError("media.idle_min must be a non-negative integer")
+    if not isinstance(media.session_prefix, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", media.session_prefix):
+        raise ValueError("Invalid media.session_prefix")
+    if media.accounts:
+        for attr in ("adc_path", "colab_config_path"):
+            paths = [getattr(a, attr).resolve() for a in accounts.values()]
+            if len(paths) != len(set(paths)):
+                raise ValueError(f"Media routing requires a separate {attr} per account")
 
     t_raw = data.get("tunnel") or {}
     tunnel = TunnelConfig(
@@ -269,6 +316,11 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         extra_env={str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()},
     )
 
+    if media.accounts and workload.session_name in media.sessions().values():
+        raise ValueError("Primary and media session names must be distinct")
+    if workload.kind == "llama_cpp" and workload.llama_model_id.startswith("qwen4-35b-a3b"):
+        allowed_gpus = ["G4"]
+
     g_raw = data.get("gcp") or {}
     gcp = GcpConfig(
         project_id=str(g_raw.get("project_id") or "").strip(),
@@ -293,6 +345,9 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         accounts=accounts,
         default_accounts=default_accounts,
         default_gpu_order=default_gpu_order,
+        allowed_gpus=allowed_gpus,
+        min_cu=min_cu,
+        media=media,
         interval_sec=int(defaults.get("interval_sec", 180)),
         jitter_ratio=float(defaults.get("jitter_ratio", 0.15)),
         req_timeout_sec=int(defaults.get("req_timeout_sec", 150)),

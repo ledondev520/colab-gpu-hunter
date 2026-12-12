@@ -4,6 +4,8 @@
 
 Hunter 按业务需求申请 Colab GPU、核对已命名的会话，并在达到空闲阈值后释放本次实例。配置了公网探针时，验真成功才报告上线。Cloud Run 可在换卡期间承接请求。
 
+[调度配置与故障处理](docs/scheduling.md)提供三账号示例。主服务使用 G4，两个指定槽位可按需串行执行 T4 或 L4 作业。启动主守护不会顺带申请辅助卡。已有安装可直接查看[升级步骤](docs/scheduling.md#升级已有配置)。
+
 ## 千问四 35B 快速开始
 
 同一套 CLI 支持 `stock`（官方 Qwen4-35B-A3B 的 GGUF 量化）和 `heretic`（社区 Heretic v2）。两版都可部署到 Colab G4 或 Cloud Run RTX PRO 6000，都提供 OpenAI 兼容 API。模型权重按指定版本和 SHA-256 下载。
@@ -52,9 +54,13 @@ python3 -m colab_hunter credit-guard --dry-run  # 试跑赠金余额巡检与熔
 ## 3. 启动 Colab 持续抢卡（本机或云端 24/7）
 
 ```bash
-# 本机自检与单轮测试（默认 workload=noop，无需 VPS 即可直接跑）
+# 只读检查，无需申请新卡
 python3 -m colab_hunter doctor
-python3 -m colab_hunter hunt --order G4,A100,L4 --once
+python3 -m colab_hunter status --json
+
+# 以下命令会实际申请 GPU，运行期间可能消耗 CU。按需选择一种运行方式。
+# 单轮申请成功后仍会运行负载，直到达到释放条件
+python3 -m colab_hunter hunt --order G4 --once --idle-min 45
 
 # 本机后台常驻（支持 custom_script / llama_cpp / noop 三种负载）
 python3 -m colab_hunter start --order G4 --interval 180 --max-hours 8.0
@@ -65,8 +71,20 @@ python3 -m colab_hunter start --order G4 --interval 180 --max-hours 8.0
 ./scripts/deploy_cloud_hunter.sh user@YOUR_CLOUD_VM                 # 一键同步代码、ADC 与定时器
 ```
 
+### 辅助任务
+
+`config.example.json` 中的 `acc1`、`acc2` 可以使用同一个媒体工位，`acc3` 只参与 G4 接力。准备好允许发给 Colab 的 Python 文件后，按任务选择以下一种命令。作业在云端执行，使用现有 CU。
+
+```bash
+python3 -m colab_hunter media run --once ./approved_job.py
+python3 -m colab_hunter media run --gpu L4 --max-wait 600 ./approved_job.py
+```
+
+默认使用 T4。工位繁忙或资源不足时，`--once` 返回 2，由原队列保留任务。执行结果未确认时返回 1，先核验原任务，避免重复提交。
+
 ### 申请和释放如何判定
 
+- 新申请只使用余额明确且高于 `defaults.min_cu` 的账号，优先空闲账号。申请超时后先查同名会话，并在同一状态目录记录退避时间。账号级余额变化可能同时包含其他作业。
 - 建议为 Hunter 配置独立的 `workload.session_name`。重新启动或申请超时后，Hunter 核对 CLI 会话名和 GPU 类型。服务端显示为 `[?]` 的实例需要在 Colab 会话列表中人工核实归属。
 - 普通轮询间隔默认在 `interval_sec` 上随机浮动 ±15%，`--jitter 0` 可关闭。收到 HTTP 429 或 503 后暂停所有槽位，等待至少达到原定间隔和服务端 `Retry-After`。
 - 启动未通过时，默认从拿到卡起保留原实例最多 45 分钟，在原实例上最多重试一次。已上线的 llama.cpp 在有生成、排队或探针无法确认时暂停空闲计时。排空后重新计时，释放前再复查一次。明确配置的最长运行时长独立生效。
@@ -91,6 +109,8 @@ MODEL_URL=https://huggingface.co/.../model.gguf \
 | --- | --- |
 | `python3 -m colab_hunter doctor` | 检查 `colab` / `gcloud` CLI、各账号 ADC 与配置 |
 | `python3 -m colab_hunter status` | 查看守护进程、各账号 CU 余额/耗率与隧道状态 |
+| `python3 -m colab_hunter status --json` | 只读查询账号槽位、CU、卡型、工位锁和退避时间 |
+| `python3 -m colab_hunter media reap` | 核验并回收空闲到期且由本调度器创建的辅助实例 |
 | `python3 -m colab_hunter hunt --order G4 --idle-min 45` | 前台运行，复用本配置的已命名会话；连续空闲 45 分钟后进入待机 |
 | `python3 -m colab_hunter stop` | 停止守护并释放本次已确认的实例；守护未运行时按配置会话名核对后释放 |
 | `python3 -m colab_hunter gcp-check` | 查询 Cloud Run 计费时长、实例状态与赠金直达链接 |

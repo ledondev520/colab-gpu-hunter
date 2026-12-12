@@ -31,7 +31,9 @@ class TestConfigAndParsing(unittest.TestCase):
     def test_load_example_config(self):
         cfg = load_config(str(REPO_ROOT / "config.example.json"))
         self.assertEqual(sorted(cfg.accounts.keys()), ["acc1", "acc2", "acc3"])
-        self.assertEqual(cfg.default_gpu_order, ["G4", "A100", "L4"])
+        self.assertEqual(cfg.default_gpu_order, ["G4"])
+        self.assertEqual(cfg.media.accounts, ["acc1", "acc2"])
+        self.assertEqual(cfg.allowed_gpus, ["G4"])
         self.assertEqual(cfg.workload.kind, "noop")
         self.assertFalse(cfg.tunnel.enabled)
         self.assertFalse(cfg.demand.enabled)
@@ -162,7 +164,7 @@ class TestWorkloadsAndCli(unittest.TestCase):
             ["gcp-check", "--hours", "12", "--json"],
             ["credit-remind", "--force", "--dry-run"],
             ["credit-guard", "--dry-run", "--daily"],
-            ["hunt", "--order", "G4,A100", "--once", "--idle-min", "45"],
+            ["hunt", "--order", "G4", "--once", "--idle-min", "45"],
             ["start", "--accounts", "acc1,acc2", "--max-hours", "6"],
         ):
             ns = parser.parse_args(argv)

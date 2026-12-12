@@ -21,6 +21,7 @@ class SessionLifecycleTests(unittest.TestCase):
         self.addCleanup(self.resources.close)
         self.tmp = Path(self.resources.enter_context(tempfile.TemporaryDirectory()))
         self.cfg = load_config(str(ROOT / "config.example.json"))
+        self.cfg.state_dir = self.tmp
         self.cfg.pid_path = self.tmp / "daemon.pid"
         self.cfg.demand.enabled = False
         for key, acct in self.cfg.accounts.items():
@@ -35,9 +36,10 @@ class SessionLifecycleTests(unittest.TestCase):
         self.resources.enter_context(patch.object(cli, "log"))
         self.notify = self.resources.enter_context(patch.object(cli, "send_notify"))
         self.args = cli.build_parser().parse_args(["hunt", "--once", "--accounts", "acc1,acc2",
-            "--order", "G4,A100", "--interval", "5", "--req-timeout", "90", "--max-wait", "0",
+            "--order", "G4", "--interval", "5", "--req-timeout", "90", "--max-wait", "0",
             "--max-hours", "2", "--idle-min", "3"])
         cli._apply_defaults(self.cfg, self.args)
+        self.stopped = set()
         self.clock = 1000
         self.resources.enter_context(patch.object(cli.time, "time", side_effect=lambda: self.clock))
         self.resources.enter_context(patch.object(cli.time, "monotonic", side_effect=lambda: self.clock))
@@ -52,6 +54,20 @@ class SessionLifecycleTests(unittest.TestCase):
     def named_row(self, endpoint="owned", gpu="G4"):
         return f"[{self.cfg.workload.session_name}] {endpoint} | Hardware: {gpu} | Shape: DEFAULT | Variant: GPU"
 
+    def existing(self, acct, args, **_):
+        if args == ["sessions"]:
+            if acct == "acc1" and acct not in self.stopped:
+                return 0, self.named_row()
+            return 0, "[colab] No active sessions found on server."
+        self.assertEqual((acct, args), ("acc1", ["stop", "-s", "owned"]))
+        self.stopped.add(acct)
+        return 0, "terminated"
+
+    def assert_released(self, account, endpoint):
+        stops = [c.args for c in self.run_cli.call_args_list if c.args[1][0] == "stop"]
+        self.assertEqual(stops, [(account, ["stop", "-s", endpoint])])
+        self.assertEqual(self.run_cli.call_args_list[-1].args, (account, ["sessions"]))
+
     def test_cli_environment_preserves_account_and_request_timeout(self):
         acct = self.cfg.accounts["acc1"]
         env = self.client.build_env(acct, req_timeout=95)
@@ -63,8 +79,9 @@ class SessionLifecycleTests(unittest.TestCase):
         other = "[?] notebook | Hardware: G4 | Shape: DEFAULT | Variant: GPU"
         def run(acct, args, **_):
             if args == ["sessions"]:
-                return 0, other + ("\n" + self.named_row() if acct == "acc2" else "")
+                return 0, other + ("\n" + self.named_row() if acct == "acc2" and acct not in self.stopped else "")
             self.assertEqual((acct, args), ("acc2", ["stop", "-s", "owned"]))
+            self.stopped.add(acct)
             return 0, "terminated"
         self.run_cli.side_effect = run
         with patch.object(cli, "ColabClient", return_value=self.client):
@@ -106,15 +123,14 @@ class SessionLifecycleTests(unittest.TestCase):
             if args == ["sessions"]:
                 if acct == "acc1":
                     queried += 1
-                    if queried >= 2:
+                    if queried >= 2 and acct not in self.stopped:
                         return 0, self.named_row()
                 return 0, "[colab] No active sessions found on server."
             if args[0] == "new":
                 return 1, "Allocation request for G4 timed out."
             if args[0] == "exec":
                 return 1, "bootstrap failed"
-            self.assertEqual(args, ["stop", "-s", "owned"])
-            return 0, ""
+            return self.existing(acct, args)
         self.run_cli.side_effect = run
         with patch.object(cli, "build_remote_bootstrap_py", return_value="test"), \
              patch.object(cli, "verify_public_route", return_value=(False, "unavailable")), \
@@ -124,19 +140,16 @@ class SessionLifecycleTests(unittest.TestCase):
         self.assertEqual(self.clock, 3700)
         self.assertEqual(sum(c.args[1][0] == "exec" for c in self.run_cli.call_args_list), 2)
         self.assertEqual(sum(c.args[1][0] == "new" for c in self.run_cli.call_args_list), 1)
-        self.assertEqual(self.run_cli.call_args_list[-1].args, ("acc1", ["stop", "-s", "owned"]))
+        self.assert_released("acc1", "owned")
 
     def test_unreadable_existing_worker_is_monitored_until_a_confirmed_sample(self):
-        def run(_, args, **_kwargs):
-            if args == ["sessions"]:
-                return 0, self.named_row()
+        def run(acct, args, **_kwargs):
             if args[0] == "exec":
                 self.assertIn("PROBE alive=", _kwargs["stdin_text"])
                 if self.clock == 1000:
                     return 124, "read timeout"
                 return 0, "PROBE alive=True tun=True ok=True reqs=3"
-            self.assertEqual(args, ["stop", "-s", "owned"])
-            return 0, ""
+            return self.existing(acct, args)
         self.run_cli.side_effect = run
         with patch.object(cli, "build_remote_bootstrap_py") as boot, \
              patch.object(cli, "verify_public_route", return_value=(True, "colab")):
@@ -153,7 +166,7 @@ class SessionLifecycleTests(unittest.TestCase):
             client_factory.assert_not_called()
 
     def test_bad_probes_do_not_release_before_confirmed_idle_window(self):
-        self.run_cli.side_effect = lambda _, args, **kw: (0, self.named_row()) if args == ["sessions"] else (0, "")
+        self.run_cli.side_effect = self.existing
         healthy = dict(sampled=True, ok=True, alive=True, tun=True, reqs=0)
         dead = {**healthy, "alive": False}
         unknown = {**dead, "sampled": False}
@@ -171,10 +184,10 @@ class SessionLifecycleTests(unittest.TestCase):
              patch.object(cli, "verify_public_route", return_value=(True, "ok")):
             self.assertEqual(self.hunt(), 10)
         self.assertEqual(self.clock, 3820)
-        self.assertEqual(self.run_cli.call_args_list[-1].args, ("acc1", ["stop", "-s", "owned"]))
+        self.assert_released("acc1", "owned")
 
     def test_unexpected_probe_exception_leaves_owned_worker_in_place(self):
-        self.run_cli.side_effect = lambda _, args, **kw: (0, self.named_row()) if args == ["sessions"] else (0, "")
+        self.run_cli.side_effect = self.existing
         healthy = dict(sampled=True, ok=True, alive=True, tun=True, reqs=0)
         with patch.object(cli, "probe_remote", side_effect=[healthy, RuntimeError("probe interrupted")]), \
              patch.object(cli, "verify_public_route", return_value=(True, "ok")), \
@@ -184,7 +197,7 @@ class SessionLifecycleTests(unittest.TestCase):
 
     def test_llama_idle_clock_starts_after_active_and_waiting_requests_drain(self):
         self.cfg.workload.kind = "llama_cpp"
-        self.run_cli.side_effect = lambda _, args, **kw: (0, self.named_row()) if args == ["sessions"] else (0, "")
+        self.run_cli.side_effect = self.existing
         samples = []
 
         def probe(*_):
@@ -196,13 +209,15 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(self.hunt(), 10)
         self.assertEqual(self.clock, 1360)
         self.assertEqual(samples[-2:], [1360, 1360])
-        self.assertEqual(self.run_cli.call_args_list[-1].args, ("acc1", ["stop", "-s", "owned"]))
+        self.assert_released("acc1", "owned")
 
     def test_route_recovers_without_rebootstrap_and_counter_rotation_preserves_active_work(self):
         session = self.cfg.workload.session_name
         store = self.cfg.accounts["acc1"].colab_config_path
         def run(acct, args, **_):
             if args == ["sessions"]:
+                if acct == "acc1" and store.exists() and acct not in self.stopped:
+                    return 0, self.named_row("captured")
                 return 0, "[colab] No active sessions found on server."
             if args[0] == "new":
                 store.write_text(json.dumps({session: {"endpoint": "captured"}}))
@@ -211,6 +226,7 @@ class SessionLifecycleTests(unittest.TestCase):
                 store.write_text(json.dumps({session: {"endpoint": "replacement"}}))
                 return 0, "BOOTSTRAP_OK"
             self.assertEqual(args, ["stop", "-s", "captured"])
+            self.stopped.add(acct)
             return 0, ""
         self.run_cli.side_effect = run
         samples = [dict(sampled=True, ok=True, alive=True, tun=True, reqs=n) for n in (25, 0, 1, 1, 1, 1)]

@@ -91,16 +91,21 @@ class ColabClient:
         """Return False only for a confirmed listing with no matching named session."""
         if not session_name.strip() or session_name == "?":
             raise ValueError("A distinct Colab session name is required")
+        matches = [(endpoint, gpu) for name, endpoint, gpu in self.sessions(acct_name, timeout)
+                   if name == session_name]
+        if len(matches) > 1:
+            raise RuntimeError(f"[{acct_name}] Ambiguous named Colab session")
+        return matches[0] if matches else False
+
+    def sessions(self, acct_name: str, timeout: int = 35) -> list[tuple[str, str, str]]:
         rc, out = self.run(acct_name, ["sessions"], timeout=timeout, req_timeout=min(12, timeout))
         if rc or "No valid default credentials" in out:
             raise RuntimeError(f"[{acct_name}] Could not verify current Colab assignments (rc={rc})")
         rows = re.findall(r"^\[([^\]\n]+)\] (\S+) \| Hardware: ([^|\s]+) \|", out, re.MULTILINE)
-        for name, endpoint, gpu in rows:
-            if name == session_name:
-                return endpoint, gpu.upper()
-        if not rows and "[colab] No active sessions found" not in out:
+        empty = "[colab] No active sessions found" in out
+        if len(rows) != out.count("| Hardware:") or empty == bool(rows):
             raise RuntimeError(f"[{acct_name}] Unrecognized Colab session listing")
-        return False
+        return [(name, endpoint, gpu.upper()) for name, endpoint, gpu in rows]
 
     def created_endpoint(self, acct_name: str, session_name: str) -> str:
         """The CLI writes this mapping before a successful new command returns."""
@@ -151,13 +156,21 @@ def allocation_backoff(output: str, interval: int) -> int | None:
 
 
 def parse_usage_output(rc: int, out: str) -> dict:
-    bal = re.search(r"Current balance:\s*([\d.]+)", out)
-    rate = re.search(r"Usage rate:\s*([\d.]+)", out)
-    cnt = re.search(r"Active assignments:\s*(\d+)", out)
+    def number(label, suffix):
+        matches = re.findall(rf"^{label}:[ \t]*(\d+(?:\.\d+)?)(?:{suffix})?[ \t]*$", out, re.M)
+        if len(matches) == 1:
+            value = float(matches[0])
+            if math.isfinite(value):
+                return value
+        return None
+
+    bal = number("Current balance", " compute units")
+    rate = number("Usage rate", "/hr")
+    cnt = re.search(r"^Active assignments:[ \t]*(\d{1,9})[ \t]*$", out, re.M)
     return {
         "ok": rc == 0,
-        "balance_cu": float(bal.group(1)) if bal else None,
-        "rate_per_hr": float(rate.group(1)) if rate else None,
-        "active_count": int(cnt.group(1)) if cnt else None,
+        "balance_cu": bal if not rc else None,
+        "rate_per_hr": rate if not rc else None,
+        "active_count": int(cnt.group(1)) if cnt and not rc else None,
         "raw": out,
     }

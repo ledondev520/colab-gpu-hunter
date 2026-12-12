@@ -44,7 +44,15 @@ OpenAI 兼容客户端的 Base URL 为 `http://127.0.0.1:8080/v1`。用毕释放
 python3 -m colab_hunter --config "$cfg" stop
 ```
 
-守护默认拿 G4、空闲 45 分钟回收、最长 8 小时。用 `start --jitter 0.15` 明确指定默认的 ±15% 错峰，用 `--max-wait` 控制等待申请的最长秒数。A100 80 GiB 或 H100 可在实际额度和可用性允许时显式加入 `--order`，40 GiB A100、L4 和 T4 不满足这个预设的显存要求。
+两个预设的 Colab 主守护只申请 G4。空闲 45 分钟回收，最长运行 8 小时。`--jitter` 默认值为 0.15，`--max-wait` 控制等待申请的秒数。
+
+第一次初始化时，可同时划分辅助任务的账号范围。把上面的初始化命令换成下面这一条，并分别授权各槽位。
+
+```bash
+python3 -m colab_hunter qwen4 init stock --accounts acc1,acc2,acc3 --media-accounts acc1,acc2
+```
+
+这里三个账号都可以接力 G4，只有前两个可以执行 T4 和 L4 作业。省略 `--media-accounts` 时关闭辅助工位。已有配置可按[调度指南](scheduling.md#升级已有配置)修改，保留原密钥。
 
 ## Cloud Run
 

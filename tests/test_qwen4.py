@@ -56,6 +56,22 @@ class Qwen4Tests(unittest.TestCase):
         keys = list(self.tmp.rglob("openai.key"))
         self.assertEqual(len({key.read_bytes() for key in keys}), 2)
 
+    def test_media_profile_never_expands_the_primary_gpu_or_account_pool(self):
+        path = self.tmp / "config.json"
+        init = ["-c", str(path), "qwen4", "init", "stock", "--accounts", "acc1,acc2,acc3", "--media-accounts"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main([*init, "acc1,missing"]), 1)
+            self.assertFalse(path.exists())
+            self.assertEqual(cli.main([*init, "acc1,acc2"]), 0)
+            cfg = load_config(str(path))
+            self.assertEqual(cfg.media.accounts, ["acc1", "acc2"])
+            self.assertEqual(cfg.default_accounts, ["acc1", "acc2", "acc3"])
+            self.assertEqual(cfg.allowed_gpus, ["G4"])
+            for command in ("start", "hunt"):
+                for card in ("A100", "T4", "L4", "G4,L4"):
+                    with self.subTest(card=card), self.assertRaises(SystemExit):
+                        cli.main(["-c", str(path), command, "--order", card])
+
     def test_connect_uses_existing_session_and_binds_loopback(self):
         cfg = self.profile("stock")
         (cfg.state_dir / "colab-ssh").touch()

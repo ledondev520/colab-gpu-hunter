@@ -16,7 +16,7 @@ from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 
-from .colab_client import ColabClient, allocation_backoff
+from .colab_client import ColabClient
 from .config import HunterConfig, discover_colab_binaries, load_config
 from .demand import (
     fetch_activity,
@@ -27,7 +27,7 @@ from .demand import (
     wait_for_demand,
 )
 from .gcp import evaluate_credit_guard, run_credit_reminder, run_gcp_check
-from . import qwen4
+from . import admission, media, qwen4, status
 from .workloads import (
     build_probe_script,
     build_remote_bootstrap_py,
@@ -44,7 +44,7 @@ def log(msg: str) -> None:
     print(f"[{now_str()}] {msg}", flush=True)
 
 
-def read_running_pid(pid_path: Path) -> int | None:
+def read_running_pid(pid_path: Path, *, cleanup=True) -> int | None:
     if not pid_path.is_file():
         return None
     try:
@@ -54,7 +54,8 @@ def read_running_pid(pid_path: Path) -> int | None:
         os.kill(pid, 0)
         return pid
     except Exception:
-        pid_path.unlink(missing_ok=True)
+        if cleanup:
+            pid_path.unlink(missing_ok=True)
         return None
 
 
@@ -104,6 +105,12 @@ def cmd_doctor(cfg: HunterConfig) -> int:
         print("  SSH tunnel  : disabled (local/standalone mode)")
     print(f"  Demand gate : {'enabled (' + (cfg.demand.status_url or cfg.demand.vps_ssh_alias) + ')' if cfg.demand.enabled else 'disabled'}")
     print(f"  Workload    : {cfg.workload.kind} (session={cfg.workload.session_name})")
+    print(f"  Primary GPUs: {', '.join(cfg.allowed_gpus)} | CU reserve: {cfg.min_cu:g}")
+    if cfg.media.accounts:
+        print(f"  Media GPUs  : T4, L4 | slots: {', '.join(cfg.media.accounts)} | idle: {cfg.media.idle_min}m")
+    if not cfg.default_gpu_order or not set(cfg.default_gpu_order).issubset(cfg.allowed_gpus):
+        print("  Invalid GPU order. Set defaults.gpu_order to allowed primary GPUs.")
+        return 1
     if cfg.workload.llama_min_vram_mib:
         try:
             build_remote_bootstrap_py(cfg)
@@ -121,9 +128,12 @@ def cmd_doctor(cfg: HunterConfig) -> int:
     return 0
 
 
-def cmd_status(cfg: HunterConfig) -> int:
+def cmd_status(cfg: HunterConfig, as_json=False) -> int:
     client = ColabClient(cfg, log_fn=log)
-    pid = read_running_pid(cfg.pid_path)
+    pid = read_running_pid(cfg.pid_path, cleanup=False)
+    if as_json:
+        print(json.dumps(status.snapshot(cfg, client, bool(pid)), allow_nan=False))
+        return 0
     print(f"colab-gpu-hunter status ({now_str()})")
     print(f"  Daemon     : {'running (PID ' + str(pid) + ')' if pid else 'stopped'}")
     for key, ac in cfg.accounts.items():
@@ -131,8 +141,10 @@ def cmd_status(cfg: HunterConfig) -> int:
             print(f"  [{key}] {ac.label}: ADC missing (run ./scripts/auth_account.sh {key})")
             continue
         u = client.parse_usage(key)
-        _, s_out = client.run(key, ["sessions"], timeout=30)
-        s0 = s_out.splitlines()[0] if s_out else "none"
+        try:
+            s0 = ", ".join(f"{name} ({gpu})" for name, _, gpu in client.sessions(key)) or "none"
+        except RuntimeError:
+            s0 = "unknown"
         print(f"  [{key}] {ac.label}: balance={u['balance_cu']} CU | rate={u['rate_per_hr']} CU/h | active={u['active_count']} | {s0}")
     if cfg.tunnel.enabled:
         vp = check_vps_port(cfg.tunnel)
@@ -158,6 +170,11 @@ def cmd_status(cfg: HunterConfig) -> int:
 
 
 def cmd_start(cfg: HunterConfig, args: argparse.Namespace) -> int:
+    with admission.exclusive(cfg.state_dir / "start.lock", wait=True):
+        return _start(cfg, args)
+
+
+def _start(cfg: HunterConfig, args: argparse.Namespace) -> int:
     existing = read_running_pid(cfg.pid_path)
     if existing:
         print(f"Daemon already running (PID {existing}). Use `status` or `stop`.")
@@ -225,18 +242,21 @@ def cmd_stop(cfg: HunterConfig) -> int:
 
     client = ColabClient(cfg, log_fn=log)
     owned = []
-    for key in cfg.ready_accounts(list(cfg.accounts.keys())):
+    for key in cfg.ready_accounts():
         try:
             session = client.named_session(key, cfg.workload.session_name)
             if session:
-                owned.append((key, session[0]))
+                if session[1] not in cfg.allowed_gpus:
+                    log("This session has hardware outside the configured policy.")
+                    return 1
+                owned.append((key, cfg.workload.session_name, session[1], session[0]))
         except RuntimeError as exc:
             log(str(exc))
             return 1
     if len(owned) > 1:
         log("Multiple accounts have this session name. Verify the intended endpoint before stopping it.")
         return 1
-    return int(bool(owned) and not client.release_endpoint(*owned[0]))
+    return int(bool(owned) and not admission.release(cfg, client, *owned[0]))
 
 
 STARTUP_BUDGET_SECONDS = 45 * 60
@@ -250,7 +270,7 @@ def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, s
         idle = min(900, max(1, timeout - 15))
         result = client.run(account, ["exec", "-s", session, "--timeout", str(idle)],
                             stdin_text=cell, timeout=timeout, req_timeout=idle)
-        log(f"Remote bootstrap output:\n{result[1][-3000:]}")
+        log(f"Bootstrap command completed (exit={result[0]})")
         return result
 
     if stopped() or left() < 1:
@@ -293,16 +313,23 @@ def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, s
     return None
 
 
+def selection(cfg, args):
+    accounts = [name.strip() for name in args.accounts.split(",")]
+    order = [gpu.strip().upper() for gpu in args.order.split(",")]
+    if len(set(accounts)) != len(accounts) or any(a not in cfg.default_accounts for a in accounts):
+        raise ValueError("Choose distinct slots from defaults.accounts.")
+    if len(set(order)) != len(order) or any(g not in cfg.allowed_gpus for g in order):
+        raise ValueError("Choose distinct GPUs from the allowed list: " + ", ".join(cfg.allowed_gpus))
+    return accounts, order
+
+
 def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace, stop_flag: dict, demand_state: dict) -> int:
-    req_accounts = [a.strip() for a in args.accounts.split(",") if a.strip() in cfg.accounts]
-    if not req_accounts:
-        raise ValueError(f"No valid account names in --accounts={args.accounts!r}")
+    req_accounts, gpu_order = selection(cfg, args)
     if not cfg.ready_accounts(req_accounts):
         raise FileNotFoundError("No authorized ADC credentials found. Run ./scripts/auth_account.sh <account> first.")
     boot_code = build_remote_bootstrap_py(cfg) if cfg.workload.llama_min_vram_mib else None
 
     sess = cfg.workload.session_name
-    gpu_order = [g.strip().upper() for g in args.order.split(",") if g.strip()]
     known_ready = set(cfg.ready_accounts(req_accounts))
     demand_gate = cfg.demand.enabled and args.idle_min > 0 and not args.no_demand_gate
     idle_lbl = f"{args.idle_min}m(demand-gated)" if demand_gate else (f"{args.idle_min}m" if args.idle_min > 0 else "off(full-hold)")
@@ -333,21 +360,20 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(f"Hot-detected new ADC credentials for [{newly}] ({cfg.accounts[newly].label}); added to pool.")
             known_ready = set(cur_ready)
 
-            available = []
-            for acct in cur_ready:
-                session = client.named_session(acct, sess)
-                if session is None:
-                    available.append(acct)
-                elif session[1] in gpu_order:
-                    endpoint, acquired_gpu = session
-                    acquired_acct = acct
-                    acquired = reuse_worker = True
-                    acquired_at = time.monotonic()
-                    log(f"[{acct}] Found named {acquired_gpu} session {sess} ({endpoint})")
-                    break
-                else:
-                    log(f"[{acct}] {sess} already has {session[1]}; leaving it in place")
-            if acquired:
+            matches = []
+            # --accounts narrows new assignments, not the inventory of existing ones.
+            for acct in cfg.ready_accounts():
+                rows = client.sessions(acct)
+                if any(name == "?" and gpu in gpu_order for name, _, gpu in rows):
+                    raise RuntimeError("Unidentified GPU assignment. Check Colab sessions before retrying.")
+                matches.extend((acct, ep, gpu) for name, ep, gpu in rows if name == sess)
+            if matches:
+                if len(matches) != 1 or matches[0][2] not in gpu_order or matches[0][0] not in req_accounts:
+                    raise RuntimeError("Ambiguous or incompatible named session. Leaving assignments unchanged.")
+                acquired_acct, endpoint, acquired_gpu = matches[0]
+                acquired = reuse_worker = True
+                acquired_at = time.monotonic()
+                log(f"[{acquired_acct}] Found named {acquired_gpu} session {sess}")
                 break
 
             if demand_gate:
@@ -371,7 +397,11 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(f"Reached max_wait={args.max_wait}s without acquiring {gpu_order}; exiting (0 CU spent).")
                 return 2
 
-            pause_seconds = None
+            pending = admission.cooldown(cfg)
+            pause_seconds = pending.delay if pending else None
+            available = [] if pending else admission.candidates(client, cur_ready, cfg.min_cu)
+            if not available and not pending:
+                log("No account has verified CU above the reserve. Leaving the request pending.")
             for acct in available:
                 if demand_gate:
                     act = fetch_activity(cfg.demand)
@@ -380,34 +410,17 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 for gpu_try in gpu_order:
                     if stop_flag["stop"]:
                         return 0
-                    t_try = time.time()
-                    log(f"Round {round_num} [{acct}] requesting Colab {gpu_try} (0 CU while waiting)...")
-                    rc, out = client.run(
-                        acct, ["new", "-s", sess, "--gpu", gpu_try],
-                        timeout=args.req_timeout + 25, req_timeout=args.req_timeout,
-                    )
-                    dt_s = time.time() - t_try
-                    if rc == 0:
-                        endpoint = client.created_endpoint(acct, sess)
+                    log(f"Round {round_num} [{acct}] requesting Colab {gpu_try}...")
+                    attempt = admission.request(cfg, client, acct, sess, gpu_try, args.req_timeout, args.interval)
+                    if attempt.endpoint:
+                        endpoint = attempt.endpoint
                         acquired, acquired_gpu, acquired_acct = True, gpu_try, acct
                         acquired_at = time.monotonic()
                         break
-                    out_lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-                    reason = " | ".join(out_lines[-3:]) if out_lines else f"exit={rc}"
-                    log(f"[{acct}] {gpu_try} unavailable ({dt_s:.1f}s, rc={rc}): {reason[:220]}")
-                    pause_seconds = allocation_backoff(out, args.interval)
-                    if pause_seconds is not None:
-                        pause_seconds = jittered_interval(args.interval, args.jitter, minimum=pause_seconds)
-                        log(f"Colab requested backoff; pausing all allocation attempts for {pause_seconds}s")
-                        break
-                    if rc == 124 or re.search(r"\b(?:readtimeout(?:error)?|timeout(?:error)?|timed out)\b", out, re.I):
-                        session = client.named_session(acct, sess)
-                        if session and session[1] in gpu_order:
-                            endpoint, acquired_gpu = session
-                            acquired, acquired_acct = True, acct
-                            acquired_at = time.monotonic()
-                            log(f"[{acct}] Confirmed named {acquired_gpu} session after timeout ({endpoint})")
-                        # The server may still be finishing this allocation.
+                    log(f"[{acct}] {gpu_try}: {attempt.reason}")
+                    if attempt.delay:
+                        pause_seconds = jittered_interval(args.interval, args.jitter, minimum=attempt.delay)
+                        log(f"Pausing all allocation attempts for {pause_seconds}s")
                         break
                 if acquired or pause_seconds is not None:
                     break
@@ -512,6 +525,9 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 break
 
             elapsed = time.time() - mount_t0
+            if client.named_session(acquired_acct, sess) != (endpoint, acquired_gpu):
+                log("Named session ended or changed. Rechecking before taking any further action.")
+                return 1
             st = probe_remote(client, cfg, acquired_acct, sess)
             u_now = client.parse_usage(acquired_acct)
             if st["sampled"] and st["reqs"] != last_reqs:
@@ -577,8 +593,8 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(f"[{acquired_acct}] Retaining {acquired_gpu} session {sess} for takeover or explicit release.")
             else:
                 log(f"Releasing [{acquired_acct}] Colab session {sess}...")
-                if not client.release_endpoint(acquired_acct, endpoint):
-                    raise RuntimeError(f"Could not confirm release of {endpoint}")
+                if not admission.release(cfg, client, acquired_acct, sess, acquired_gpu, endpoint):
+                    raise RuntimeError("Could not confirm release of the original endpoint")
                 end_u = client.parse_usage(acquired_acct)
                 spent = (
                     round(start_usage["balance_cu"] - end_u["balance_cu"], 2)
@@ -588,17 +604,25 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 run_min = max(0.0, (time.time() - mount_t0) / 60.0)
                 log(
                     f"[{acquired_acct}] Released {sess} | reason={release_reason} | uptime={run_min:.0f}m "
-                    f"| spent={spent} CU | remaining={end_u['balance_cu']} CU | active={end_u['active_count']}"
+                    f"| account balance change={spent} CU | remaining={end_u['balance_cu']} CU | active={end_u['active_count']}"
                 )
                 send_notify(
                     f"Colab {acquired_gpu} Offline",
-                    f"Account: {cfg.accounts[acquired_acct].label}\nReason: {release_reason} ({run_min:.0f}m)\nSpent: {spent} CU | Remaining: {end_u['balance_cu']} CU",
+                    f"Account: {cfg.accounts[acquired_acct].label}\nReason: {release_reason} ({run_min:.0f}m)\nAccount balance change: {spent} CU | Remaining: {end_u['balance_cu']} CU",
                     cfg.notify,
                     log_fn=log,
                 )
 
 
 def cmd_hunt(cfg: HunterConfig, args: argparse.Namespace) -> int:
+    with admission.exclusive(cfg.state_dir / "hunter.lock") as locked:
+        if not locked:
+            log("A primary hunter already holds this state directory.")
+            return 2
+        return _run_hunter(cfg, args)
+
+
+def _run_hunter(cfg: HunterConfig, args: argparse.Namespace) -> int:
     stop_flag = {"stop": False}
 
     def on_sig(_sig, _frame):
@@ -649,6 +673,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--config", "-c", default=None, help="Path to config.json (default: ./config.json or ~/.config/colab-gpu-hunter/config.json)")
     sub = ap.add_subparsers(dest="cmd")
+    media.add_commands(sub.add_parser("media", help="Run a job on a shared T4 or L4"))
     qwen4.add_commands(sub.add_parser("qwen4", help="Set up Qwen4 on Colab and Cloud Run"))
 
     for name, help_txt in [
@@ -657,7 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
     ]:
         p = sub.add_parser(name, help=help_txt)
         p.add_argument("--accounts", default=None, help="Comma-separated account keys from config.json")
-        p.add_argument("--order", "--gpu", dest="order", default=None, help="GPU priority list, e.g. G4,A100,L4")
+        p.add_argument("--order", "--gpu", dest="order", default=None, help="GPU priority list within defaults.allowed_gpus, e.g. G4")
         p.add_argument("--interval", type=int, default=None, help="Seconds between hunt rounds")
         p.add_argument("--jitter", type=float, default=None, help="Relative round interval jitter (default 0.15, 0 disables)")
         p.add_argument("--req-timeout", type=int, default=None, help="Per-request Colab assign timeout seconds")
@@ -671,7 +696,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "hunt":
             p.add_argument("--once", action="store_true", help="Run a single hunt attempt and exit")
 
-    sub.add_parser("status", help="Show daemon status, account CU balances, and tunnel/traffic state")
+    p_status = sub.add_parser("status", help="Show daemon status, account CU balances, and tunnel/traffic state")
+    p_status.add_argument("--json", dest="as_json", action="store_true", help="Read-only, filtered slot inventory")
     sub.add_parser("stop", help="Stop the background daemon and release its named Colab session")
     sub.add_parser("doctor", help="Check dependencies, account ADC files, and config validity")
     sub.add_parser("test-notify", help="Send a test notification via configured channels")
@@ -697,6 +723,7 @@ def _apply_defaults(cfg: HunterConfig, args: argparse.Namespace) -> None:
         args.accounts = ",".join(cfg.default_accounts)
     if getattr(args, "order", None) is None:
         args.order = ",".join(cfg.default_gpu_order)
+    selection(cfg, args)
     if getattr(args, "interval", None) is None:
         args.interval = cfg.interval_sec
     if getattr(args, "jitter", None) is None:
@@ -729,13 +756,28 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         except KeyboardInterrupt:
             return 130
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
+    if args.cmd == "media":
+        try:
+            return media.command(cfg, args, ap)
+        except (OSError, ValueError, SyntaxError, RuntimeError) as exc:
+            print(f"Media operation failed: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     if args.cmd == "doctor":
         return cmd_doctor(cfg)
     if args.cmd == "status":
-        return cmd_status(cfg)
+        return cmd_status(cfg, args.as_json)
     if args.cmd == "stop":
-        return cmd_stop(cfg)
+        try:
+            return cmd_stop(cfg)
+        except RuntimeError as exc:
+            log(f"Could not verify release: {exc}")
+            return 1
     if args.cmd == "test-notify":
         send_notify("colab-gpu-hunter test", "Notification channel check succeeded.",
                     replace(cfg.notify, telegram_enabled=False), log_fn=log)
