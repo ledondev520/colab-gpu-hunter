@@ -24,46 +24,58 @@
 | 接入 Codex CLI / Pi / OpenCode / Python Agents SDK 与可续跑修复流 | [Agent 接入指南](docs/agents.md) |
 | 通用自定义负载、24/7 云端托管、GCP 赠金守卫与单文件 Cloud Run 兜底 | [通用托管与 Cloud Run 指南](docs/cloudrun-custom.md) |
 
-## 快速开始（千问四 Heretic v2 + 可选生图 Sidecar）
+## 快速开始
 
-### 1. 安装依赖与账号授权
+### 方式一：一句话交给你的 AI Agent（推荐）
+
+把下面这句话直接发给 Claude Code / Codex / OpenCode / Cursor / Antigravity 等任意 Agent，即可自动读懂项目并带你完成预检与部署：
+
+```text
+请阅读 https://github.com/ledondev520/colab-gpu-hunter 并按文档帮我检查本机环境，带我一步步完成 Colab GPU 抢卡与千问四（含可选 Z-Image-Turbo 生图 Sidecar）部署，涉及账号授权或申请 GPU 前先向我确认。
+```
+
+### 方式二：手动命令行部署
+
+<details>
+<summary>展开查看 3 步手动命令（千问四 Heretic v2 + 可选 Z-Image-Turbo 生图 Sidecar）</summary>
+
+1. 安装 CLI 并隔离授权账号槽位：
 
 ```bash
 git clone https://github.com/ledondev520/colab-gpu-hunter.git
 cd colab-gpu-hunter
 chmod +x scripts/*.sh deploy/cloudrun/*.sh examples/*.sh examples/codex-qwen4
 
-# 安装 Google 官方开源 google-colab-cli
 curl -LsSf https://astral.sh/uv/install.sh | sh
 uv tool install git+https://github.com/googlecolab/google-colab-cli.git@v0.8.1
 
-# 隔离授权一个或多个 Colab 槽位（各槽位目录独立，互不覆盖）
 ./scripts/auth_account.sh acc1
 ./scripts/auth_account.sh acc2
 ```
 
-### 2. 初始化并启动 G4 守护
+2. 初始化并启动 G4 守护（如需官方版将 `heretic` 改为 `stock`）：
 
 ```bash
-# 初始化破限版配置（如需官方版将 heretic 改为 stock；加 --with-sidecar 同时挂载 Z-Image-Turbo 生图与 RAG/ASR）
 python3 -m colab_hunter qwen4 init heretic --accounts acc1,acc2 --with-sidecar
 
 cfg="$HOME/.config/colab-gpu-hunter/qwen4-heretic/config.json"
 python3 -m colab_hunter --config "$cfg" doctor    # 只读预检，不申请 GPU
-python3 -m colab_hunter --config "$cfg" start     # 后台启动（以下会实际申请 G4 并消耗 CU）
+python3 -m colab_hunter --config "$cfg" start     # 后台启动（实际申请 G4 并消耗 CU）
 python3 -m colab_hunter --config "$cfg" status
 ```
 
-### 3. 转发至本机 OpenAI 兼容 API
+3. 转发至本机 OpenAI 兼容 API（`8080`: Qwen4，`8081`: Sidecar 生图/RAG/ASR）：
 
 ```bash
-# 待日志显示上线后，在新终端保持本机回环转发（8080: Qwen4 API，8081: Sidecar 生图/RAG/ASR）
 python3 -m colab_hunter qwen4 connect heretic --port 8080 --sidecar-port 8081
 
-# 验证模型接口（用毕后执行 --config "$cfg" stop 释放本次 Colab 会话）
 key="$(tr -d '\r\n' < "$HOME/.config/colab-gpu-hunter/qwen4-heretic/config-state/openai.key")"
 curl -fsS http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $key"
 ```
+
+用毕执行 `python3 -m colab_hunter --config "$cfg" stop` 释放本次 Colab 会话。
+
+</details>
 
 ## 常用命令
 

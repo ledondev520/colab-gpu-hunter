@@ -24,29 +24,38 @@ A multi-account Google Colab GPU scheduler and on-demand hunter with reproducibl
 | Connect Codex CLI, Pi Agent, OpenCode, or Python Agents SDK | [Agent Client Setup (CN)](docs/agents.md) |
 | Custom workloads, 24/7 Cloud VM hosting, GCP credit guard & single-file Cloud Run | [Custom Hosting & Cloud Run (CN)](docs/cloudrun-custom.md) |
 
-## Quick Start (Qwen4 Heretic v2 + Optional Sidecar)
+## Quick Start
 
-### 1. Install CLI & Authorize Account Slots
+### Option 1: One-Line Agent Setup (Recommended)
+
+Paste this single sentence into Claude Code, Codex, OpenCode, Cursor, or any coding agent to inspect your environment and guide deployment automatically:
+
+```text
+Read https://github.com/ledondev520/colab-gpu-hunter and its docs, check my local environment, and walk me through setting up Colab GPU hunting and Qwen4 (with the optional Z-Image-Turbo sidecar) — ask before authorizing accounts or allocating any GPU.
+```
+
+### Option 2: Manual CLI Setup
+
+<details>
+<summary>Expand 3-step manual commands (Qwen4 Heretic v2 + optional Z-Image-Turbo sidecar)</summary>
+
+1. Install CLI and authorize isolated account slots:
 
 ```bash
 git clone https://github.com/ledondev520/colab-gpu-hunter.git
 cd colab-gpu-hunter
 chmod +x scripts/*.sh deploy/cloudrun/*.sh examples/*.sh examples/codex-qwen4
 
-# Install Google's official open-source google-colab-cli
 curl -LsSf https://astral.sh/uv/install.sh | sh
 uv tool install git+https://github.com/googlecolab/google-colab-cli.git@v0.8.1
 
-# Authorize isolated per-slot ADC credentials (no account overlap)
 ./scripts/auth_account.sh acc1
 ./scripts/auth_account.sh acc2
 ```
 
-### 2. Initialize & Start the G4 Daemon
+2. Initialize and start the G4 daemon (use `stock` for official weights or `heretic` for Heretic v2):
 
 ```bash
-# Use `stock` for official weights or `heretic` for Heretic v2.
-# Add `--with-sidecar` to co-host Z-Image-Turbo image generation, Doc RAG, and ASR on port 18081.
 python3 -m colab_hunter qwen4 init heretic --accounts acc1,acc2 --with-sidecar
 
 cfg="$HOME/.config/colab-gpu-hunter/qwen4-heretic/config.json"
@@ -55,17 +64,18 @@ python3 -m colab_hunter --config "$cfg" start     # Requests a G4 and consumes C
 python3 -m colab_hunter --config "$cfg" status
 ```
 
-### 3. Forward to Local OpenAI-Compatible APIs
+3. Forward to local OpenAI-compatible APIs (`8080`: Qwen4, `8081`: Sidecar):
 
 ```bash
-# Once logs show the server is healthy, keep loopback forwarding open in another terminal:
-# 127.0.0.1:8080 -> Qwen4 LLM API | 127.0.0.1:8081 -> Sidecar (Z-Image-Turbo / RAG / ASR)
 python3 -m colab_hunter qwen4 connect heretic --port 8080 --sidecar-port 8081
 
-# Verify the LLM endpoint (run `--config "$cfg" stop` when finished to release the Colab session)
 key="$(tr -d '\r\n' < "$HOME/.config/colab-gpu-hunter/qwen4-heretic/config-state/openai.key")"
 curl -fsS http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $key"
 ```
+
+Run `python3 -m colab_hunter --config "$cfg" stop` when finished to release the Colab session.
+
+</details>
 
 ## Common Commands
 
