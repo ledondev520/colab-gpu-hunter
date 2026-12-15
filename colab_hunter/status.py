@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import re
 
 from . import admission
+from .demand import is_production_window_active
 from .media import fingerprint
 
 
@@ -75,6 +76,8 @@ def snapshot(cfg, client, daemon_running):
     media.update(owned=owned, busy=_busy(cfg.state_dir / "media.lock"), idle_min=cfg.media.idle_min,
                  last_phase=phase if phase in phases else None)
     pause = admission.cooldown(cfg)
+    window_active = is_production_window_active(cfg.demand.window_path, scope=cfg.demand.window_scope)
     return {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "daemon_running": daemon_running,
             "min_cu": cfg.min_cu, "retry_in_sec": pause.delay if pause else 0,
+            "production_window_active": window_active,
             "accounts": {alias[k]: s[0] for k, s in samples.items()}, "primary": main, "media": media}

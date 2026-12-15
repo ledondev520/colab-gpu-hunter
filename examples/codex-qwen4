@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ -z "${QWEN4_API_KEY:-}" ]; then
+    KEY_FILE="${QWEN4_KEY_FILE:-$HOME/.config/colab-gpu-hunter/qwen4-heretic/config-state/openai.key}"
+    QWEN4_API_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+fi
+export QWEN4_API_KEY
+
+exec codex -p qwen4-g4 "$@"

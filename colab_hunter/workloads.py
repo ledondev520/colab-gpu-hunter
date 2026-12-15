@@ -60,6 +60,12 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
         custom_b64 = base64.b64encode(wl.custom_script_path.read_bytes()).decode("ascii")
         custom_is_py = wl.custom_script_path.suffix.lower() == ".py"
 
+    sidecar_b64 = ""
+    if wl.sidecar_script_path:
+        if not wl.sidecar_script_path.is_file():
+            raise FileNotFoundError(f"Sidecar script not found: {wl.sidecar_script_path}")
+        sidecar_b64 = base64.b64encode(wl.sidecar_script_path.read_bytes()).decode("ascii")
+
     forwards = _build_tunnel_forwards(tun) if tun.enabled else []
     llama_tag = wl.llama_release_tag
     llama_tar = f"https://github.com/ggml-org/llama.cpp/releases/download/{llama_tag}/llama-{llama_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
@@ -80,6 +86,10 @@ def build_remote_bootstrap_py(cfg: HunterConfig) -> str:
         "llama_gguf_entry": wl.llama_gguf_entry,
         "llama_mmproj": wl.llama_mmproj,
         "llama_min_vram_mib": wl.llama_min_vram_mib,
+        "sidecar_b64": sidecar_b64,
+        "sidecar_port": wl.sidecar_port,
+        "sidecar_min_vram_mib": wl.sidecar_min_vram_mib,
+        "sidecar_pip_packages": wl.sidecar_pip_packages,
         "tunnel_enabled": tun.enabled,
         "tunnel_key_b64": tun_key_b64,
         "known_hosts_b64": known_hosts_b64,
@@ -198,7 +208,7 @@ try:
         if worker_ready and tunnel_ready and (not SPEC["llama_min_vram_mib"] or serves_selected_model(API_KEY)):
             print("BOOTSTRAP_OK", flush=True)
             raise SystemExit(0)
-    subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker' || true", shell=True)
+    subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker|cgh_sidecar' || true", shell=True)
     time.sleep(1)
 
     need_apt = []
@@ -338,6 +348,25 @@ try:
         subprocess.Popen(["/tmp/cgh_tun_loop.sh"], stdout=open("/tmp/cgh_tun.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
         time.sleep(4)
         print(f"TUNNEL_STARTED={{SPEC['forwards']}}", flush=True)
+
+    if SPEC.get("sidecar_b64") and vram_mib >= SPEC.get("sidecar_min_vram_mib", 70000):
+        STAGE["name"] = "starting-sidecar"
+        open("/tmp/cgh_sidecar.py", "wb").write(base64.b64decode(SPEC["sidecar_b64"]))
+        os.chmod("/tmp/cgh_sidecar.py", 0o755)
+        pkgs = " ".join(shlex.quote(p) for p in (SPEC.get("sidecar_pip_packages") or []))
+        install_line = f"python3 -m pip install -q {{pkgs}}\\n" if pkgs else ""
+        sidecar_boot = (
+            "#!/usr/bin/env bash\\nset -e\\n"
+            f"{{install_line}}"
+            "pkill -f '/tmp/cgh_sidecar.py' || true\\n"
+            f"CGH_SIDECAR_PORT={{int(SPEC['sidecar_port'])}} CGH_API_KEY_FILE=/tmp/cgh_api_key "
+            "CGH_ENABLE_TTS=0 CGH_ENABLE_VOICE_CLONE=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
+            "nohup python3 /tmp/cgh_sidecar.py >/tmp/cgh_sidecar.log 2>&1 &\\n"
+        )
+        open("/tmp/cgh_sidecar_boot.sh", "w").write(sidecar_boot)
+        os.chmod("/tmp/cgh_sidecar_boot.sh", 0o700)
+        subprocess.Popen(["/tmp/cgh_sidecar_boot.sh"], stdout=open("/tmp/cgh_sidecar_boot.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        print(f"SIDECAR_BOOTSTRAPPED=127.0.0.1:{{int(SPEC['sidecar_port'])}}", flush=True)
 
     open("/tmp/cgh_bootstrap_ready", "w").close()
     print("BOOTSTRAP_OK", flush=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -12,6 +13,8 @@ import tempfile
 import time
 
 from .colab_client import allocation_backoff
+
+MAX_EVENTS_LINES = 500
 
 
 @contextmanager
@@ -113,10 +116,35 @@ def request(cfg, client, account, session, gpu, timeout, interval):
             return Attempt("created" if rc == 0 else "recovered", live[0])
         if rc in (0, 124) or re.search(r"timeout|timed out|connection (?:reset|aborted)|broken pipe|\b50[024]\b", out, re.I):
             return pause("unconfirmed", max(60, interval))
-        if re.search(r"\b40[13]\b|unauthorized|precondition failed|too many active", out, re.I):
+        if re.search(r"\b(?:40[13]|412)\b|unauthorized|precondition failed|too many active", out, re.I):
             return pause("restricted", max(1800, interval))
         write_state(path, {})
         return Attempt("unavailable")
+
+
+def record_event(state_dir: Path, event: str, **fields) -> None:
+    """Append a bounded, sanitized JSONL lifecycle record (never store endpoints or secrets)."""
+    allowed = {"account", "gpu", "reason", "uptime_min", "balance_cu", "spent_cu", "detail", "workload"}
+    entry = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "event": str(event),
+    }
+    for key, val in fields.items():
+        if key in allowed and val is not None:
+            entry[key] = val
+    path = state_dir / "events.jsonl"
+    try:
+        with exclusive(state_dir / "events.lock", wait=True) as locked:
+            if not locked:
+                return
+            lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+            lines.append(json.dumps(entry, ensure_ascii=False, allow_nan=False))
+            lines = lines[-MAX_EVENTS_LINES:]
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_dir, delete=False) as temp:
+                temp.write("\n".join(lines) + "\n")
+            os.replace(temp.name, path)
+    except OSError:
+        pass
 
 
 def release(cfg, client, account, session, gpu, endpoint):

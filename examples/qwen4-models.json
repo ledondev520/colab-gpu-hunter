@@ -1,0 +1,21 @@
+{
+  "models": [{
+    "slug": "qwen4-35b-a3b-heretic",
+    "display_name": "Qwen4 G4",
+    "description": "Qwen4 35B A3B Heretic over the Responses API",
+    "default_reasoning_level": "high",
+    "supported_reasoning_levels": [{"effort": "high", "description": "Use the deployed model's reasoning mode"}],
+    "shell_type": "unified_exec",
+    "visibility": "list",
+    "supported_in_api": true,
+    "priority": 1,
+    "base_instructions": "You are a coding agent. Follow the user's task, workspace instructions and permission limits. Protect private data, preserve unrelated work and use tools to inspect files before making focused edits. Verify the result with appropriate tests. Report what you verified and any limitations. Follow the user's requested output format exactly.",
+    "default_reasoning_summary": "none",
+    "support_verbosity": false,
+    "truncation_policy": {"mode": "tokens", "limit": 10000},
+    "supports_parallel_tool_calls": false,
+    "context_window": 1048576,
+    "experimental_supported_tools": [],
+    "input_modalities": ["text"]
+  }]
+}

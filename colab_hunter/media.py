@@ -116,24 +116,25 @@ class MediaPool:
                         delay = 30 * retries
                 time.sleep(delay)
 
-    def acquire(self, state, gpu, pinned):
+    def acquire(self, state, gpu, pinned, fallback_gpu=None):
         accounts = self.cfg.ready_accounts(self.cfg.media.accounts)
         if not accounts or (state.get("owned") and state["account"] not in accounts):
             return "missing_credentials"
         if state.get("phase") in ("running", "uncertain"):
             return "uncertain"
+        gpu_order = [gpu] + ([fallback_gpu] if fallback_gpu and fallback_gpu != gpu else [])
         live = self.inventory(accounts)
         if state.get("owned") and (not live or not self.matches(state, *live)):
             self.save({"last_account": state["account"]}, "detached")
             return "detached"
         if live:
             key, card, endpoint = live
-            if card != gpu or pinned and key != pinned:
+            if card not in gpu_order or pinned and key != pinned:
                 self.reap_locked(state)
                 return "occupied"
             if not admission.candidates(self.client, [key], self.cfg.min_cu):
                 return "no_cu"
-            owned = bool(state.get("owned"))
+            gpu, owned = card, bool(state.get("owned"))
         else:
             pending = admission.cooldown(self.cfg)
             if pending:
@@ -143,14 +144,30 @@ class MediaPool:
             if not eligible:
                 self.save(state, "no_cu")
                 return "no_cu"
-            key = eligible[0]
-            self.save(state, "requesting", last_account=key)
-            attempt = admission.request(self.cfg, self.client, key, self.sessions[gpu], gpu,
-                                        self.cfg.req_timeout_sec, self.cfg.interval_sec)
-            if not attempt.endpoint:
-                self.save(state, attempt.reason)
-                return attempt.reason
-            endpoint, owned = attempt.endpoint, attempt.reason == "created"
+            key = endpoint = ""
+            owned = False
+            last_reason = "unavailable"
+            acct_candidates = eligible if len(gpu_order) > 1 else eligible[:1]
+            for card in gpu_order:
+                stop_round = False
+                for cand in acct_candidates:
+                    self.save(state, "requesting", last_account=cand)
+                    attempt = admission.request(self.cfg, self.client, cand, self.sessions[card], card,
+                                                self.cfg.req_timeout_sec, self.cfg.interval_sec)
+                    if attempt.endpoint:
+                        key, gpu, endpoint = cand, card, attempt.endpoint
+                        owned = attempt.reason == "created"
+                        stop_round = True
+                        break
+                    last_reason = attempt.reason
+                    if attempt.reason != "unavailable" or attempt.delay:
+                        self.save(state, attempt.reason)
+                        return attempt.reason
+                if stop_round:
+                    break
+            if not endpoint:
+                self.save(state, last_reason)
+                return last_reason
         self.save(state, "checking", account=key, gpu=gpu, binding=fingerprint(endpoint),
                   owned=owned, last_use=time.time())
         if owned and self.cfg.media.idle_min:
@@ -192,7 +209,7 @@ class MediaPool:
                 if locked:
                     state = admission.read_state(self.path)
                     try:
-                        reason = self.acquire(state, args.gpu, args.account)
+                        reason = self.acquire(state, args.gpu, args.account, args.fallback_gpu)
                     except RuntimeError:
                         reason = "unverified"
                     if not reason:
@@ -219,6 +236,8 @@ def add_commands(parser):
     run = sub.add_parser("run", help="Execute one approved Python file remotely on the shared media slot")
     run.add_argument("script", type=Path)
     run.add_argument("--gpu", type=str.upper, default="T4", choices=list(HARDWARE))
+    run.add_argument("--fallback-gpu", type=str.upper, default=None, choices=list(HARDWARE),
+                     help="Optional secondary GPU tried only after all eligible slots report primary unavailable")
     run.add_argument("--account", help="Pin to a configured media slot")
     run.add_argument("--once", action="store_true", help="Return 2 if not ready after one check")
     run.add_argument("--max-wait", type=int, default=0, help="Seconds to wait for admission (0: unlimited)")
@@ -236,6 +255,8 @@ def command(cfg, args, parser):
         return pool.reap(args.wait, args.confirm_idle)
     if args.account is not None and args.account not in cfg.media.accounts:
         parser.error("--account must be an eligible media slot.")
+    if args.fallback_gpu is not None and args.fallback_gpu == args.gpu:
+        parser.error("--fallback-gpu must differ from --gpu.")
     if args.timeout < 1 or args.max_wait < 0 or args.script.suffix != ".py":
         parser.error("Provide a Python file, a positive timeout and a nonnegative max wait.")
     code = args.script.read_text(encoding="utf-8")

@@ -85,6 +85,8 @@ class DemandConfig:
     vps_ssh_alias: str = ""
     local_status_port: int = 18940
     poll_sec: int = 20
+    window_path: Path | None = None
+    window_scope: str = "colab-gpu-hunter"
 
 
 @dataclass
@@ -126,6 +128,10 @@ class WorkloadConfig:
     llama_gguf_entry: str = ""
     llama_mmproj: str = ""
     llama_min_vram_mib: int = 0
+    sidecar_script_path: Path | None = None
+    sidecar_port: int = 18081
+    sidecar_min_vram_mib: int = 70000
+    sidecar_pip_packages: list[str] = field(default_factory=list)
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -279,12 +285,15 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
     )
 
     d_raw = data.get("demand") or {}
+    window_p = expand_path(d_raw.get("window_path")) or (state_dir / "production-window.json")
     demand = DemandConfig(
         enabled=bool(d_raw.get("enabled", False)),
         status_url=str(d_raw.get("status_url") or "").strip(),
         vps_ssh_alias=str(d_raw.get("vps_ssh_alias") or tunnel.vps_ssh_alias).strip(),
         local_status_port=int(d_raw.get("local_status_port", 18940)),
         poll_sec=int(d_raw.get("poll_sec", 20)),
+        window_path=window_p,
+        window_scope=str(d_raw.get("window_scope") or "colab-gpu-hunter").strip(),
     )
 
     n_raw = data.get("notify") or {}
@@ -301,6 +310,21 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
     custom_p = expand_path(w_raw.get("custom_script_path"))
     if custom_p and not custom_p.is_absolute():
         custom_p = (cfg_path.parent / custom_p).resolve()
+    sidecar_p = expand_path(w_raw.get("sidecar_script_path"))
+    if sidecar_p and not sidecar_p.is_absolute():
+        sidecar_p = (cfg_path.parent / sidecar_p).resolve()
+    sidecar_port = int(w_raw.get("sidecar_port", 18081))
+    if not 1 <= sidecar_port <= 65535:
+        raise ValueError("workload.sidecar_port must be between 1 and 65535")
+    sidecar_min_vram = int(w_raw.get("sidecar_min_vram_mib", 70000))
+    if sidecar_min_vram < 0:
+        raise ValueError("workload.sidecar_min_vram_mib must be non-negative")
+    raw_pkgs = w_raw.get("sidecar_pip_packages") or []
+    if not isinstance(raw_pkgs, list) or any(
+        not isinstance(pkg, str) or not re.fullmatch(r"[A-Za-z0-9._=<>\[\]-]{1,80}", pkg)
+        for pkg in raw_pkgs
+    ):
+        raise ValueError("workload.sidecar_pip_packages must contain valid package specs")
     workload = WorkloadConfig(
         kind=str(w_raw.get("kind") or "noop").strip().lower(),
         session_name=str(w_raw.get("session_name") or "colab-gpu-worker").strip(),
@@ -313,6 +337,10 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         llama_gguf_entry=str(w_raw.get("llama_gguf_entry") or "").strip(),
         llama_mmproj=str(w_raw.get("llama_mmproj") or "").strip(),
         llama_min_vram_mib=int(w_raw.get("llama_min_vram_mib") or 0),
+        sidecar_script_path=sidecar_p,
+        sidecar_port=sidecar_port,
+        sidecar_min_vram_mib=sidecar_min_vram,
+        sidecar_pip_packages=list(raw_pkgs),
         extra_env={str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()},
     )
 

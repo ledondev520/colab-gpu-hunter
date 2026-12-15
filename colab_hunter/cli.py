@@ -22,6 +22,7 @@ from .demand import (
     fetch_activity,
     fmt_age,
     is_demand_active,
+    is_production_window_active,
     send_notify,
     send_telegram_alert,
     wait_for_demand,
@@ -332,6 +333,10 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
     sess = cfg.workload.session_name
     known_ready = set(cfg.ready_accounts(req_accounts))
     demand_gate = cfg.demand.enabled and args.idle_min > 0 and not args.no_demand_gate
+    hold_window = lambda: (
+        not args.once
+        and is_production_window_active(cfg.demand.window_path, scope=cfg.demand.window_scope)
+    )
     idle_lbl = f"{args.idle_min}m(demand-gated)" if demand_gate else (f"{args.idle_min}m" if args.idle_min > 0 else "off(full-hold)")
     log(
         f"Starting hunt cycle | accounts={','.join(req_accounts)} (ready={','.join(sorted(known_ready))}) "
@@ -376,7 +381,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(f"[{acquired_acct}] Found named {acquired_gpu} session {sess}")
                 break
 
-            if demand_gate:
+            if demand_gate and not hold_window():
                 act = fetch_activity(cfg.demand)
                 if is_demand_active(act, args.idle_min, min_ts=demand_state["min_ts"]) is False:
                     if args.once:
@@ -385,6 +390,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     if not wait_for_demand(
                         stop_flag, cfg.demand, args.idle_min,
                         min_ts=demand_state["min_ts"], poll_sec=args.demand_poll, log_fn=log,
+                        window_active=hold_window,
                     ):
                         return 0
                     demand_state["min_ts"] = 0
@@ -403,7 +409,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
             if not available and not pending:
                 log("No account has verified CU above the reserve. Leaving the request pending.")
             for acct in available:
-                if demand_gate:
+                if demand_gate and not hold_window():
                     act = fetch_activity(cfg.demand)
                     if is_demand_active(act, args.idle_min, min_ts=demand_state["min_ts"]) is False:
                         break
@@ -429,7 +435,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 break
             if args.once:
                 return 2
-            if pause_seconds is None and demand_gate:
+            if pause_seconds is None and demand_gate and not hold_window():
                 act = fetch_activity(cfg.demand)
                 if is_demand_active(act, args.idle_min, min_ts=demand_state["min_ts"]) is False:
                     continue
@@ -468,6 +474,10 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
         hw_desc = acquired_gpu
         if not reattached and not awaiting_probe:
             log(f"Acquired [{acct_label}] Colab {acquired_gpu}! balance={bal} CU, rate={rate} CU/h")
+            admission.record_event(
+                cfg.state_dir, "acquired", account=acquired_acct, gpu=acquired_gpu,
+                balance_cu=bal, workload=cfg.workload.kind,
+            )
             send_notify(
                 f"Colab {acquired_gpu} Acquired",
                 f"Account: {acct_label}\nGPU: {acquired_gpu} | Rate: {rate} CU/h | Balance: {bal} CU\nBootstrapping workload ({cfg.workload.kind})...",
@@ -501,6 +511,10 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     log_fn=log,
                 )
             elif not reattached:
+                admission.record_event(
+                    cfg.state_dir, "online", account=acquired_acct, gpu=acquired_gpu,
+                    workload=cfg.workload.kind, detail=detail,
+                )
                 send_notify(
                     f"Colab {acquired_gpu} Online",
                     f"Account: {acct_label}\nGPU: {hw_desc}\nWorkload: {cfg.workload.kind} | Rate: {rate} CU/h\nPolicy: max {args.max_hours:g}h / idle {args.idle_min}m",
@@ -573,7 +587,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(f"Reached max_hours={args.max_hours:g}h; rotating GPU.")
                 break
 
-            if idle_sec > 0 and elapsed >= min(600.0, idle_sec) and idle_now >= idle_sec:
+            if idle_sec > 0 and elapsed >= min(600.0, idle_sec) and idle_now >= idle_sec and not hold_window():
                 if require_metrics:
                     final = probe_remote(client, cfg, acquired_acct, sess)
                     if not idle_sample(final, True) or final["reqs"] != last_reqs:
@@ -605,6 +619,11 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(
                     f"[{acquired_acct}] Released {sess} | reason={release_reason} | uptime={run_min:.0f}m "
                     f"| account balance change={spent} CU | remaining={end_u['balance_cu']} CU | active={end_u['active_count']}"
+                )
+                admission.record_event(
+                    cfg.state_dir, "released", account=acquired_acct, gpu=acquired_gpu,
+                    reason=release_reason, uptime_min=round(run_min, 1),
+                    spent_cu=spent, balance_cu=end_u["balance_cu"],
                 )
                 send_notify(
                     f"Colab {acquired_gpu} Offline",

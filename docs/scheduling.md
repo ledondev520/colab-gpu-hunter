@@ -49,11 +49,14 @@ python3 -m colab_hunter media run --once ./approved_job.py
 # 明确需要 L4，最多等待 600 秒，脚本执行超时设为 1200 秒
 python3 -m colab_hunter media run --gpu L4 --max-wait 600 --timeout 1200 ./approved_job.py
 
+# 优先尝试 T4；仅当所有合规账号明确回报 T4 缺货时，同轮回退尝试 L4
+python3 -m colab_hunter media run --gpu T4 --fallback-gpu L4 --once ./approved_job.py
+
 # 限定已授权的一个账号
 python3 -m colab_hunter media run --account acc2 --once ./approved_job.py
 ```
 
-优先复用卡型与账号都匹配的唯一具名实例。需要新卡时，先考虑有余额的空闲账号，在同等条件下轮换。T4 和 L4 共用一把锁。每轮至多申请一张辅助卡。申请结果不明时复核原账号，收到限流信号就暂停申请，遵守服务端等待时间。派发脚本前核对实例和 `nvidia-smi` 型号。脚本提交后不会自动重跑。
+优先复用卡型（含 `--fallback-gpu`）与账号都匹配的唯一具名实例。需要新卡时，先考虑有余额的空闲账号，在同等条件下轮换。T4 和 L4 共用一把锁。指定 `--fallback-gpu` 时，只有所有合规账号对主卡型都明确返回缺货（`unavailable`），才会在本轮尝试备选卡型；收到 HTTP 412、429、503、超时或归属不明时立即停止并遵守退避，不切卡也不换号绕限。派发脚本前核对实例和 `nvidia-smi` 型号。脚本提交后不会自动重跑。
 
 默认在当前进程等待，退出进程不会留下新的后台排队任务。可使用 `--once` 或 `--max-wait` 控制等待。已经发出的网络请求可能晚于等待时限返回。`--timeout` 默认 900 秒。
 
@@ -62,6 +65,26 @@ python3 -m colab_hunter media run --account acc2 --once ./approved_job.py
 | 0 | 已收到成功退出和原实例回读。按业务验收产物 |
 | 2 且提示 `Media pending` | 尚未提交，原任务可保留排位。参数错误也可能返回 2，先核对错误信息 |
 | 1 或执行期间断联 | 先查原任务和已有产物。不要按失败码自动再投一份 |
+
+## 申请、释放判定与限时生产窗口
+
+- **余额与归属**：新申请只使用余额明确且严格高于 `defaults.min_cu` 的账号，优先空闲账号；申请超时后先查同名会话并在 `admission.json` 记录跨重启退避。服务端显示为 `[?]` 的实例须人工核实归属。
+- **退避策略**：普通轮询间隔默认在 `interval_sec` 上随机浮动 ±15%（`--jitter 0` 可关闭）。收到 HTTP 429 或 503 时暂停所有槽位并遵守服务端 `Retry-After`；收到 HTTP 401/403/412 或并发受限时进入长退避（`restricted`），不换号绕限。
+- **启动恢复与空闲排空**：启动未通过时，默认从拿卡起保留原实例最多 45 分钟并重试一次。已上线的 `llama.cpp` 在存在生成中、排队请求或探针无法确认时暂停空闲计时，排空后重新计时并在释放前复查一次。`max_hours` 最长持卡时长独立生效。
+- **限时生产保留窗口**：在需要连续批处理、暂缓空闲熔断时，可在 `demand.window_path`（默认 `<state_dir>/production-window.json`）写入权限为 `0600` 的普通 JSON 文件（硬顶上限 20 小时，超时或权限过宽自动忽略）：
+
+```json
+{
+  "enabled": true,
+  "scope": "colab-gpu-hunter",
+  "from_epoch": 1765700000,
+  "until_epoch": 1765736000
+}
+```
+
+窗口生效期间，`status --json` 的 `production_window_active` 为 `true`，主守护不会因空闲进入待机或触发空闲熔断，到期后自动恢复省电策略。
+- **结构化事件日志（`events.jsonl`）**：主守护会在 `<state_dir>/events.jsonl` 追加脱敏 JSONL 生命周期事件（`acquired`、`online`、`released`，上限 500 条），仅记录槽位别名、GPU、原因与用量变化，不含实例地址或凭据，方便外部监控脚本零 Token 消费。
+- **多账号蓝绿切卡原则**：若通过自建网关（如 Nginx）把主服务从备用账号迁移回主力账号，建议先在目标槽位预热新 G4、校验 `/health` 与推理冒烟，再原子切换上游端口并等待旧实例在途请求排空后再执行释放，避免中断长流式响应。
 
 ## 回收与异常恢复
 

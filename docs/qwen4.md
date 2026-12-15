@@ -89,6 +89,45 @@ curl -fsS "$service_url/v1/models" \
 
 两个版本若要同时运行，各自用独立配置、VPS 端口、域名和 Cloud Run 服务。选定模型以后保持主备同版。
 
+## G4 同卡多模态 Sidecar（Z-Image-Turbo 生图 + RAG + ASR）
+
+在 96 GiB 显存的 Colab G4 上，运行 Qwen4-35B-A3B 后仍有可观剩余显存，可通过可选 Sidecar（[examples/sidecar/g4_tools_sidecar.py](../examples/sidecar/g4_tools_sidecar.py)）在同一张 G4 上挂载多模态工具，监听 `127.0.0.1:18081` 并复用同一份 Bearer Key，不影响主模型端口（`18080`）：
+
+| 能力 | 默认开源模型 | 接口 | 说明 |
+| --- | --- | --- | --- |
+| 快速生图 / 图生图 | `Tongyi-MAI/Z-Image-Turbo`（Apache 2.0） | `POST /v1/images/generations`、`POST /v1/tools/image/generate` | 无审查快速扩散，9 步出图，支持文生图与 `image_b64` 图生图，显存不足时自动切 CPU offload |
+| 文档检索（RAG） | `Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B` | `POST /v1/embeddings` | 供本地文档检索与初筛 |
+| 语音识别（ASR） | `Qwen/Qwen3-ASR-1.7B-hf` | `POST /v1/audio/transcriptions` | 仅开启转写；TTS 与声音克隆默认关闭 |
+
+在初始化配置时加 `--with-sidecar` 即可启用（显存低于 `70000 MiB` 的实例会自动跳过挂载）：
+
+```bash
+python3 -m colab_hunter qwen4 init heretic --accounts acc1,acc2 --with-sidecar
+```
+
+上线后在 `connect` 命令加上 `--sidecar-port` 同时转发主服务与 Sidecar：
+
+```bash
+python3 -m colab_hunter qwen4 connect heretic --port 8080 --sidecar-port 8081
+```
+
+验证 Sidecar 健康状态并生成一张测试图：
+
+```bash
+key="$(tr -d '\r\n' < "$HOME/.config/colab-gpu-hunter/qwen4-heretic/config-state/openai.key")"
+curl -fsS http://127.0.0.1:8081/health
+curl -fsS http://127.0.0.1:8081/v1/images/generations \
+  -H "Authorization: Bearer $key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Minimalist ceramic tea cup on sunlit linen table, editorial photography","size":"1024x1024","steps":9}'
+```
+
+通过环境变量（如 `CGH_ENABLE_IMAGE=0`、`CGH_ENABLE_RAG=0`、`CGH_ENABLE_ASR=0` 或 `CGH_IMAGE_MODEL=...`）可按需裁剪或替换 Sidecar 加载的模型。
+
+## Agent 客户端接入
+
+Codex CLI、Pi Agent、OpenCode、Python Agents SDK 以及断点续跑的小范围代码修复工作流见 [Agent 客户端接入指南](agents.md)。
+
 ## Telegram 告警
 
 建立自己的 Telegram 机器人并获取目标聊天 ID，先给该机器人发一条消息或将它加入目标群。在仓库之外放一个只允许本人读取的 env 文件，例如 `~/.config/colab-gpu-hunter/telegram.env`。

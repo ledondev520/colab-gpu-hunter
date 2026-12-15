@@ -44,6 +44,19 @@ PRESETS = {
     ),
 }
 REGIONS = ("us-central1", "asia-southeast1", "asia-south2", "europe-west4")
+SIDECAR_PIP_PACKAGES = [
+    "fastapi",
+    "uvicorn[standard]",
+    "python-multipart",
+    "pillow",
+    "soundfile",
+    "transformers",
+    "diffusers",
+    "accelerate",
+    "pymupdf",
+    "python-docx",
+    "openpyxl",
+]
 
 
 def model_files(variant):
@@ -61,7 +74,7 @@ def profile_path(variant, explicit=None):
     return Path.home() / ".config" / "colab-gpu-hunter" / f"qwen4-{variant}" / "config.json"
 
 
-def init_profile(variant, path, accounts, telegram_env=None, media_accounts=()):
+def init_profile(variant, path, accounts, telegram_env=None, media_accounts=(), with_sidecar=False):
     if path.exists():
         raise ValueError(f"Profile already exists: {path}")
     if not accounts or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) for name in accounts):
@@ -75,16 +88,25 @@ def init_profile(variant, path, accounts, telegram_env=None, media_accounts=()):
         write_private(key, secrets.token_hex(32) + "\n")
     model_id = PRESETS[variant][0]
     files = model_files(variant)
+    workload = {
+        "kind": "llama_cpp", "session_name": model_id, "api_key_path": str(key),
+        "llama_model_id": model_id, "llama_gguf_files": files,
+        "llama_gguf_entry": files[0]["filename"], "llama_mmproj": files[-1]["filename"],
+        "llama_min_vram_mib": 65536,
+    }
+    if with_sidecar:
+        sidecar_script = Path(__file__).resolve().parents[1] / "examples" / "sidecar" / "g4_tools_sidecar.py"
+        workload.update(
+            sidecar_script_path=str(sidecar_script),
+            sidecar_port=18081,
+            sidecar_min_vram_mib=70000,
+            sidecar_pip_packages=list(SIDECAR_PIP_PACKAGES),
+        )
     data = {
         "state_dir": str(state_dir),
         "accounts": {name: {"label": name} for name in accounts},
         "defaults": {"accounts": accounts, "gpu_order": ["G4"], "allowed_gpus": ["G4"], "idle_min": 45, "max_hours": 8},
-        "workload": {
-            "kind": "llama_cpp", "session_name": model_id, "api_key_path": str(key),
-            "llama_model_id": model_id, "llama_gguf_files": files,
-            "llama_gguf_entry": files[0]["filename"], "llama_mmproj": files[-1]["filename"],
-            "llama_min_vram_mib": 65536,
-        },
+        "workload": workload,
         "gcp": {"cloudrun_service": model_id, "cloudrun_gpu_type": "nvidia-rtx-pro-6000"},
     }
     if media_accounts:
@@ -98,6 +120,8 @@ def init_profile(variant, path, accounts, telegram_env=None, media_accounts=()):
     print(f"Profile: {path}")
     print(f"OpenAI key file: {key}")
     print(f"Start: python3 -m colab_hunter --config {shlex.quote(str(path))} start")
+    if with_sidecar:
+        print(f"Sidecar (Z-Image-Turbo + RAG + ASR) enabled on G4 port 18081; forward with: python3 -m colab_hunter qwen4 connect {variant} --port 8080 --sidecar-port 8081")
 
 
 def write_private(path, data):
@@ -105,9 +129,12 @@ def write_private(path, data):
         handle.write(data)
 
 
-def connect(cfg, port, account):
+def connect(cfg, port, account, sidecar_port=0):
     if not 1 <= port <= 65535:
         raise ValueError("Local port must be between 1 and 65535.")
+    if sidecar_port:
+        if not 1 <= sidecar_port <= 65535 or sidecar_port == port:
+            raise ValueError("Sidecar port must be between 1 and 65535 and differ from --port.")
     accounts = cfg.ready_accounts([account] if account else None)
     client = ColabClient(cfg)
     matches = []
@@ -132,12 +159,17 @@ def connect(cfg, port, account):
     bridge = [client.colab_bin or "colab", "--auth=adc", "--config", str(acct.colab_config_path),
               "ssh", "--proxy-mode", "--colab-internal-mode", "cmd",
               "-s", cfg.workload.session_name, "-i", str(identity)]
+    forwards = ["-L", f"127.0.0.1:{port}:127.0.0.1:{cfg.tunnel.local_port}"]
+    if sidecar_port:
+        forwards.extend(["-L", f"127.0.0.1:{sidecar_port}:127.0.0.1:{cfg.workload.sidecar_port}"])
     cmd = ["ssh", "-F", "/dev/null", "-N", "-i", str(identity), "-o", "IdentitiesOnly=yes",
            "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new",
            "-o", f"UserKnownHostsFile={known_hosts}", "-o", f"HostKeyAlias={endpoint}",
            "-o", f"ProxyCommand={shlex.join(bridge).replace('%', '%%')}",
-           "-L", f"127.0.0.1:{port}:127.0.0.1:{cfg.tunnel.local_port}", "root@colab-runtime"]
+           *forwards, "root@colab-runtime"]
     print(f"OpenAI base URL: http://127.0.0.1:{port}/v1", flush=True)
+    if sidecar_port:
+        print(f"Sidecar base URL: http://127.0.0.1:{sidecar_port}/v1", flush=True)
     print(f"OpenAI key file: {cfg.workload.api_key_path}", flush=True)
     return subprocess.run(cmd, env=client.build_env(acct)).returncode
 
@@ -247,10 +279,14 @@ def add_commands(parser):
     init.add_argument("--accounts", default="acc1", help="Comma-separated ADC slot names")
     init.add_argument("--media-accounts", help="Optional subset of --accounts eligible for shared T4/L4 jobs")
     init.add_argument("--telegram-env", help="Optional local env file for Telegram alerts")
+    init.add_argument("--with-sidecar", action="store_true",
+                      help="Co-host the optional G4 sidecar (Z-Image-Turbo image gen + Doc RAG + ASR) on port 18081")
     tunnel = sub.add_parser("connect", help="Forward the named Colab API to this computer")
     tunnel.add_argument("variant", choices=PRESETS)
     tunnel.add_argument("--account", help="Account slot, if more than one is configured")
     tunnel.add_argument("--port", type=int, default=8080, help="Local listening port")
+    tunnel.add_argument("--sidecar-port", type=int, default=0,
+                        help="Optional local port forwarding to the G4 sidecar (e.g. 8081 -> 18081)")
     cloud = sub.add_parser("cloudrun", help="Plan or deploy a Qwen4 RTX PRO 6000 service")
     cloud.add_argument("variant", choices=PRESETS)
     cloud.add_argument("--project", required=True)
@@ -272,6 +308,6 @@ def run(args):
     if args.qwen4_cmd == "init":
         accounts = list(dict.fromkeys(name.strip() for name in args.accounts.split(",")))
         media_accounts = [key.strip() for key in args.media_accounts.split(",")] if args.media_accounts else []
-        init_profile(args.variant, path, accounts, args.telegram_env, media_accounts)
+        init_profile(args.variant, path, accounts, args.telegram_env, media_accounts, with_sidecar=args.with_sidecar)
         return 0
-    return connect(load_config(str(path)), args.port, args.account)
+    return connect(load_config(str(path)), args.port, args.account, sidecar_port=args.sidecar_port)

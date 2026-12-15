@@ -46,6 +46,10 @@
     "llama_gguf_files": [],
     "llama_gguf_entry": "",
     "llama_mmproj": "",
+    "sidecar_script_path": "",
+    "sidecar_port": 18081,
+    "sidecar_min_vram_mib": 70000,
+    "sidecar_pip_packages": [],
     "extra_env": {}
   },
   "tunnel": {
@@ -67,7 +71,9 @@
     "status_url": "https://example.com/api/status",
     "vps_ssh_alias": "",
     "local_status_port": 18940,
-    "poll_sec": 20
+    "poll_sec": 20,
+    "window_path": "~/.config/colab-gpu-hunter/production-window.json",
+    "window_scope": "colab-gpu-hunter"
   },
   "notify": {
     "macos_native": true,

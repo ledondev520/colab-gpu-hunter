@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "qwen4": {
+      "name": "Qwen4",
+      "env": [
+        "QWEN4_API_KEY"
+      ],
+      "npm": "@ai-sdk/openai",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "qwen4-35b-a3b-heretic": {
+          "name": "Qwen4",
+          "limit": {
+            "context": 1048576,
+            "output": 16384
+          }
+        }
+      }
+    }
+  },
+  "model": "qwen4/qwen4-35b-a3b-heretic",
+  "small_model": "qwen4/qwen4-35b-a3b-heretic",
+  "share": "disabled"
+}

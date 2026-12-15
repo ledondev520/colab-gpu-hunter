@@ -1,0 +1,26 @@
+# Uncomment and set the absolute path to examples/qwen4-models.json
+# model_catalog_json = "/absolute/path/to/qwen4-models.json"
+model = "qwen4-35b-a3b-heretic"
+model_provider = "qwen4_g4"
+model_reasoning_summary = "none"
+web_search = "disabled"
+
+[model_providers.qwen4_g4]
+name = "Qwen4 G4"
+# Default loopback from `python3 -m colab_hunter qwen4 connect heretic --port 8080`
+# Replace with your own HTTPS gateway URL when using a shared domain.
+base_url = "http://127.0.0.1:8080/v1"
+env_key = "QWEN4_API_KEY"
+wire_api = "responses"
+supports_websockets = false
+
+[features]
+apps = false
+multi_agent_v2 = false
+memories = false
+
+[agents]
+enabled = false
+
+[shell_environment_policy]
+exclude = ["QWEN4_API_KEY"]

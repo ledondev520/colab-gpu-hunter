@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import stat
 import subprocess
 import sys
 import time
@@ -12,6 +14,43 @@ from pathlib import Path
 from typing import Callable
 
 from .config import DemandConfig, NotifyConfig
+
+MAX_PRODUCTION_WINDOW_SECONDS = 20 * 3600
+
+
+def is_production_window_active(
+    window_path: Path | None,
+    *,
+    scope: str = "colab-gpu-hunter",
+    now: float | None = None,
+) -> bool:
+    """Validate an operator-bounded hold window (hard cap <= 20h, 0600 regular file)."""
+    if not window_path:
+        return False
+    try:
+        info = window_path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or (info.st_mode & 0o077)
+            or info.st_size > 4096
+        ):
+            return False
+        grant = json.loads(window_path.read_bytes().decode("utf-8"))
+        if not isinstance(grant, dict):
+            return False
+        start, end = grant.get("from_epoch"), grant.get("until_epoch")
+        current = time.time() if now is None else now
+        return (
+            grant.get("enabled") is True
+            and grant.get("scope") == scope
+            and type(start) is int
+            and type(end) is int
+            and start <= current < end
+            and 0 < end - start <= MAX_PRODUCTION_WINDOW_SECONDS
+        )
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def fmt_age(sec: int | float | None) -> str:
@@ -212,8 +251,9 @@ def wait_for_demand(
     min_ts: int = 0,
     poll_sec: int | None = None,
     log_fn: Callable[[str], None] = print,
+    window_active: Callable[[], bool] | None = None,
 ) -> bool:
-    if idle_min <= 0 or not demand_cfg.enabled:
+    if idle_min <= 0 or not demand_cfg.enabled or (window_active and window_active()):
         return True
     act = fetch_activity(demand_cfg)
     if is_demand_active(act, idle_min, min_ts=min_ts) is True:
@@ -230,6 +270,9 @@ def wait_for_demand(
             if stop_flag["stop"]:
                 return False
             time.sleep(1)
+        if window_active and window_active():
+            log_fn("Production hold window is active. Waking GPU hunter.")
+            return True
         act = fetch_activity(demand_cfg)
         if is_demand_active(act, idle_min, min_ts=min_ts) is True:
             log_fn(f"New traffic detected (last activity {fmt_age(act.get('idle_sec'))} ago). Waking GPU hunter.")
