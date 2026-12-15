@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="assets/logo.png" width="72" height="72" alt="colab-gpu-hunter" />
+  <img src="assets/logo.png" width="80" height="80" alt="colab-gpu-hunter" />
 </p>
 
 # colab-gpu-hunter
