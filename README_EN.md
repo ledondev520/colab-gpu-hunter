@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.png" width="72" height="72" alt="colab-gpu-hunter" />
+</p>
+
 # colab-gpu-hunter
 
 [简体中文](README.md) | English
